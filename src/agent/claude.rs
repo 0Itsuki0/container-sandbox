@@ -41,7 +41,7 @@ impl AgentProvider for Claude {
             None => {}
         }
         let args = match mode {
-            StartMode::Interactive => String::new(),
+            StartMode::Interactive { session_id } => format!(" --session-id {}", quote(session_id)),
             StartMode::Resume { session_id } => format!(" --resume {}", quote(session_id)),
             StartMode::Headless { prompt, session_id } => {
                 format!(" -p --session-id {} -- {}", quote(session_id), quote(prompt))
@@ -51,8 +51,18 @@ impl AgentProvider for Claude {
         script
     }
 
-    fn setting_mounts(&self, workspace: &Path) -> Result<Vec<Mount>> {
-        let host = host_config_dir()?;
+    /// `CLAUDE_CONFIG_DIR` if set (as Claude honours it), else `~/.claude`.
+    fn config_home(&self) -> Result<PathBuf> {
+        if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
+            return Ok(dir.into());
+        }
+        let home = std::env::home_dir()
+            .context("could not determine the home directory; set CLAUDE_CONFIG_DIR")?;
+        Ok(home.join(".claude"))
+    }
+
+    fn setting_mounts(&self, config_home: &Path, workspace: &Path) -> Vec<Mount> {
+        let host = config_home;
         let container = Path::new(CONTAINER_CONFIG_DIR);
         let mut mounts: Vec<Mount> = READ_ONLY_SETTINGS
             .iter()
@@ -70,18 +80,16 @@ impl AgentProvider for Claude {
             container: container.join(&project),
             read_only: false,
         });
-        Ok(mounts)
+        mounts
     }
-}
 
-/// The host's Claude config dir: `CLAUDE_CONFIG_DIR` if set (as Claude honours it), else `~/.claude`.
-fn host_config_dir() -> Result<PathBuf> {
-    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
-        return Ok(dir.into());
+    fn session_exists(&self, config_home: &Path, workspace: &Path, session_id: &str) -> bool {
+        config_home
+            .join("projects")
+            .join(project_dir_name(workspace))
+            .join(format!("{session_id}.jsonl"))
+            .is_file()
     }
-    let home = std::env::home_dir()
-        .context("could not determine the home directory; set CLAUDE_CONFIG_DIR")?;
-    Ok(home.join(".claude"))
 }
 
 /// Claude's folder name for a project under `~/.claude/projects`: every UTF-16 unit that isn't
@@ -142,7 +150,7 @@ mod tests {
 
     #[test]
     fn api_key_mode_exports_a_placeholder_key() {
-        let script = Claude::new(Some("real-key")).startup_script(&StartMode::Interactive);
+        let script = Claude::new(Some("real-key")).startup_script(&StartMode::Interactive { session_id: "s" });
         assert!(script.starts_with(&format!(
             "export CLAUDE_CONFIG_DIR=/home/agent/.claude\nexport ANTHROPIC_API_KEY={PLACEHOLDER_API_KEY}\n"
         )));
@@ -153,20 +161,20 @@ mod tests {
     fn oauth_mode_writes_credentials_file_then_execs_claude() {
         let claude = Claude::new(None);
         claude.set_credential(oauth());
-        let script = claude.startup_script(&StartMode::Interactive);
+        let script = claude.startup_script(&StartMode::Interactive { session_id: "s" });
         assert!(script.starts_with(
             "export CLAUDE_CONFIG_DIR=/home/agent/.claude\nmkdir -p \"$CLAUDE_CONFIG_DIR\" && cat > \"$CLAUDE_CONFIG_DIR/.credentials.json\" <<'EOF'\n"
         ));
         assert!(!script.contains("real-access"));
-        assert!(script.ends_with("\nEOF\nexec claude --dangerously-skip-permissions"));
+        assert!(script.ends_with("\nEOF\nexec claude --dangerously-skip-permissions --session-id 's'"));
     }
 
     #[test]
     fn without_credential_only_execs_claude() {
-        let script = Claude::new(None).startup_script(&StartMode::Interactive);
+        let script = Claude::new(None).startup_script(&StartMode::Interactive { session_id: "s" });
         assert_eq!(
             script,
-            "export CLAUDE_CONFIG_DIR=/home/agent/.claude\nexec claude --dangerously-skip-permissions"
+            "export CLAUDE_CONFIG_DIR=/home/agent/.claude\nexec claude --dangerously-skip-permissions --session-id 's'"
         );
     }
 
@@ -190,14 +198,27 @@ mod tests {
 
     #[test]
     fn setting_mounts_share_settings_read_only_and_the_project_read_write() -> Result<()> {
-        let mounts = Claude::new(None).setting_mounts(Path::new("/Users/me/app"))?;
-        let host = host_config_dir()?;
+        let host = Path::new("/Users/me/.claude");
+        let mounts = Claude::new(None).setting_mounts(host, Path::new("/Users/me/app"));
         let read_only: Vec<_> = mounts.iter().filter(|m| m.read_only).map(|m| m.container.clone()).collect();
         assert_eq!(read_only.len(), 6);
         assert!(read_only.contains(&Path::new("/home/agent/.claude/settings.json").to_path_buf()));
         let project = mounts.iter().find(|m| !m.read_only).unwrap();
         assert_eq!(project.host, host.join("projects/-Users-me-app"));
         assert_eq!(project.container, Path::new("/home/agent/.claude/projects/-Users-me-app"));
+        Ok(())
+    }
+
+    #[test]
+    fn session_exists_looks_in_the_project_folder() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let workspace = Path::new("/Users/me/app");
+        let project = home.path().join("projects/-Users-me-app");
+        std::fs::create_dir_all(&project)?;
+        std::fs::write(project.join("abc.jsonl"), "{}")?;
+        let claude = Claude::new(None);
+        assert!(claude.session_exists(home.path(), workspace, "abc"));
+        assert!(!claude.session_exists(home.path(), workspace, "other"));
         Ok(())
     }
 

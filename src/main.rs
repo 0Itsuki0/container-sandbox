@@ -1,6 +1,7 @@
 mod cli;
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -57,8 +58,13 @@ fn run(agent: String, name: Option<String>, detach: Option<String>, read_only: b
     let api_key = std::env::var("ANTHROPIC_API_KEY").ok();
     let workspace = std::env::current_dir()?.canonicalize()?;
     let provider = agent::get(&agent, None).with_context(|| format!("unsupported agent: {agent}"))?;
-    // From this shell's environment, like `api_key`.
-    let setting_mounts = provider.setting_mounts(&workspace)?;
+    // From this shell's environment, like `api_key`; compared with the sandbox's own.
+    let mut config_home = provider.config_home()?;
+    if let Some(id) = &name
+        && let Some(old) = registered_config_home(id)?
+    {
+        config_home = choose_config_home(id, &old, config_home)?;
+    }
     let request = Request::Run {
         name,
         agent,
@@ -66,7 +72,7 @@ fn run(agent: String, name: Option<String>, detach: Option<String>, read_only: b
         detach: detach.clone(),
         workspace,
         read_only,
-        setting_mounts,
+        config_home,
     };
     let (session, reply) = daemon::open_session(daemon::connect_or_start_daemon()?, &request)?;
     let Reply::Run { id, running } = reply else {
@@ -141,4 +147,68 @@ fn run_container(args: &[&str]) -> Result<()> {
         String::from_utf8_lossy(&output.stderr).trim()
     );
     Ok(())
+}
+
+/// Sandbox `id`'s config home in the registry; `None` for a new sandbox, or one made before it was kept.
+fn registered_config_home(id: &str) -> Result<Option<PathBuf>> {
+    let (session, reply) = daemon::open_session(daemon::connect_or_start_daemon()?, &Request::Ls)?;
+    daemon::close_session(session);
+    let Reply::Ls(sandboxes) = reply else {
+        bail!("unexpected reply from the daemon");
+    };
+    Ok(sandboxes
+        .into_iter()
+        .find(|sandbox| sandbox.id == id && !sandbox.config_home.is_empty())
+        .map(|sandbox| PathBuf::from(sandbox.config_home)))
+}
+
+/// The config home for this run of sandbox `id`: its own (`old`) vs this shell's (`new`).
+fn choose_config_home(id: &str, old: &Path, new: PathBuf) -> Result<PathBuf> {
+    let (old_display, new_display) = (old.display(), new.display());
+    match (old == new, old.exists(), new.exists()) {
+        (true, true, _) => Ok(new),
+        (true, false, _) => bail!("{id}'s config home {old_display} no longer exists"),
+        (false, false, true) => {
+            eprintln!(
+                "warning: {id}'s config home {old_display} no longer exists; using {new_display}: its earlier sessions can't be resumed"
+            );
+            Ok(new)
+        }
+        (false, true, false) => {
+            eprintln!("warning: {new_display} doesn't exist; {id} keeps {old_display}");
+            Ok(old.to_path_buf())
+        }
+        (false, false, false) => bail!("neither {old_display} nor {new_display} exists"),
+        (false, true, true) => {
+            ensure!(
+                std::io::stdin().is_terminal(),
+                "{id} uses {old_display}, this shell {new_display}: run it in a terminal to choose"
+            );
+            eprint!(
+                "{id} uses {old_display}; this shell uses {new_display}.\nSwitch to {new_display}? The sandbox won't see its sessions under {old_display}. [y/N] "
+            );
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            Ok(if answer.trim().eq_ignore_ascii_case("y") { new } else { old.to_path_buf() })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_home_choice_without_a_prompt() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (a, b, gone) = (dir.path().join("a"), dir.path().join("b"), dir.path().join("gone"));
+        std::fs::create_dir_all(&a)?;
+        std::fs::create_dir_all(&b)?;
+        assert_eq!(choose_config_home("s", &a, a.clone())?, a, "same, exists");
+        assert!(choose_config_home("s", &gone, gone.clone()).is_err(), "same, missing");
+        assert_eq!(choose_config_home("s", &gone, b.clone())?, b, "old missing: new");
+        assert_eq!(choose_config_home("s", &a, gone.clone())?, a, "new missing: old");
+        assert!(choose_config_home("s", &gone, dir.path().join("gone2")).is_err(), "both missing");
+        Ok(())
+    }
 }

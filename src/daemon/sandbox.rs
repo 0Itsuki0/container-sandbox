@@ -2,6 +2,7 @@
 //! `container` is the truth: the registry is checked against it on every operation.
 
 use std::collections::HashMap;
+use std::os::unix::fs::symlink;
 use std::fs::Permissions;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -28,20 +29,17 @@ exit 1
 "#;
 
 /// The host directory mounted into a sandbox, at the same path; its parents are empty placeholders.
-/// With the host's global settings shared alongside it.
+/// With the agent's host config dir, whose settings are shared alongside it.
 pub(super) struct Workspace {
     pub(super) path: PathBuf,
     pub(super) read_only: bool,
-    pub(super) setting_mounts: Vec<Mount>,
+    pub(super) config_home: PathBuf,
 }
 
 pub(super) struct Sandboxes {
     egress: Arc<Egress>,
     /// One operation at a time: they read and write the registry and `container` state.
     operation: Mutex<()>,
-    /// Each sandbox's read-only settings, from its latest `run`: they follow that CLI's environment.
-    /// In memory only; mirrored until the next `run` replaces them.
-    read_only_settings: Mutex<HashMap<String, Vec<Mount>>>,
 }
 
 impl Sandboxes {
@@ -51,7 +49,6 @@ impl Sandboxes {
         let sandboxes = Self {
             egress,
             operation: Mutex::new(()),
-            read_only_settings: Mutex::default(),
         };
         sandboxes.reconcile()?;
         for sandbox in registry::list()? {
@@ -60,12 +57,14 @@ impl Sandboxes {
         Ok(sandboxes)
     }
 
-    /// Bring every sandbox's mirror up to date with the read-only settings of its latest `run`.
+    /// Bring every sandbox's mirror up to date with the read-only settings of its config home.
     pub(super) fn sync_settings(&self) {
-        let settings = self.read_only_settings.lock().unwrap().clone();
-        for (id, mounts) in settings {
-            if let Err(error) = sync_settings(&id, &mounts) {
-                eprintln!("settings sync for {id} failed: {error:#}");
+        let Ok(sandboxes) = registry::list() else { return };
+        for sandbox in sandboxes {
+            let read_only: Vec<Mount> =
+                setting_mounts(&sandbox).into_iter().filter(|mount| mount.read_only).collect();
+            if let Err(error) = sync_settings(&sandbox.id, &read_only) {
+                eprintln!("settings sync for {} failed: {error:#}", sandbox.id);
             }
         }
     }
@@ -106,35 +105,56 @@ impl Sandboxes {
             }
             None => self.create(&id, agent, workspace)?,
         };
+        let config_home = workspace.config_home.display().to_string();
+        if sandbox.config_home != config_home {
+            // The CLI chose to switch: the last session lives under the old home.
+            sandbox.config_home = config_home;
+            sandbox.session_id = None;
+            registry::add(sandbox.clone())?;
+            // The old home's settings must not linger in the mirror.
+            let _ = std::fs::remove_dir_all(paths::settings_mirror_dir(&id)?);
+        }
         // A fresh provider each run: this run's API key, or the OAuth one from Keychain.
         let provider = self.add_route(&id, agent, api_key)?;
         let running = container_states()?.get(&id).is_some_and(|state| state == "running");
 
-        let session_id;
-        let mode = match detach {
-            Some(prompt) => {
-                ensure!(!running, "sandbox {id} is running");
-                session_id = uuid::Uuid::new_v4().to_string();
+        if detach.is_some() {
+            ensure!(!running, "sandbox {id} is running");
+        }
+        // An attached run resumes the sandbox's last session, whatever mode it ran in, if it's
+        // there to resume (a task that failed early wrote none; it may have been deleted).
+        let resumable = sandbox.session_id.clone().filter(|session_id| {
+            provider.session_exists(
+                &workspace.config_home,
+                &workspace.path,
+                session_id,
+            )
+        });
+        // Every new session gets a known id, kept as the sandbox's last session.
+        let session_id = match (&resumable, detach) {
+            (Some(session_id), None) => session_id.clone(),
+            _ => {
+                let session_id = uuid::Uuid::new_v4().to_string();
                 sandbox.session_id = Some(session_id.clone());
                 registry::add(sandbox.clone())?;
-                StartMode::Headless {
-                    prompt,
-                    session_id: &session_id,
-                }
+                session_id
             }
-            None => match &sandbox.session_id {
-                Some(session_id) => StartMode::Resume { session_id },
-                None => StartMode::Interactive,
+        };
+        let mode = match detach {
+            Some(prompt) => StartMode::Headless {
+                prompt,
+                session_id: &session_id,
+            },
+            None if resumable.is_some() => StartMode::Resume {
+                session_id: &session_id,
+            },
+            None => StartMode::Interactive {
+                session_id: &session_id,
             },
         };
-        // This run's read-only settings replace the last run's: mirror them now, keep them synced.
-        let read_only: Vec<Mount> =
-            workspace.setting_mounts.iter().filter(|mount| mount.read_only).cloned().collect();
-        let previous = self.read_only_settings.lock().unwrap().insert(id.clone(), read_only.clone());
-        if previous.is_some_and(|previous| previous != read_only) {
-            // Entries the last run had and this one doesn't must not linger.
-            let _ = std::fs::remove_dir_all(paths::settings_mirror_dir(&id)?);
-        }
+        let (read_only, read_write): (Vec<Mount>, Vec<Mount>) =
+            setting_mounts(&sandbox).into_iter().partition(|mount| mount.read_only);
+        point_links(&id, &read_write)?;
         sync_settings(&id, &read_only)?;
         let script = format!(
             "export PATH={CONTAINER_MOUNT_DIR}/bin:$PATH\n{}{}",
@@ -193,6 +213,7 @@ impl Sandboxes {
                 created: sandbox.created,
                 workspace: sandbox.workspace,
                 read_only: sandbox.read_only,
+                config_home: sandbox.config_home,
             })
             .collect())
     }
@@ -226,9 +247,13 @@ impl Sandboxes {
                 session_id: None,
                 workspace: workspace.path.display().to_string(),
                 read_only: workspace.read_only,
+                config_home: workspace.config_home.display().to_string(),
             };
             std::fs::create_dir_all(paths::settings_mirror_dir(id)?)?;
-            create_container(id, &network, gateway, image, workspace)?;
+            let read_write: Vec<Mount> =
+                setting_mounts(&sandbox).into_iter().filter(|mount| !mount.read_only).collect();
+            point_links(id, &read_write)?;
+            create_container(id, &network, gateway, image, workspace, &read_write)?;
             registry::add(sandbox.clone())?;
             Ok(sandbox)
         })();
@@ -237,6 +262,7 @@ impl Sandboxes {
             let _ = run_container(&["network", "delete", &network]);
             let _ = std::fs::remove_dir_all(paths::sandbox_dir(id)?);
             let _ = std::fs::remove_dir_all(paths::settings_mirror_dir(id)?);
+            let _ = std::fs::remove_dir_all(paths::links_dir(id)?);
         }
         created
     }
@@ -277,7 +303,7 @@ impl Sandboxes {
         }
         let _ = std::fs::remove_dir_all(paths::sandbox_dir(&sandbox.id)?);
         let _ = std::fs::remove_dir_all(paths::settings_mirror_dir(&sandbox.id)?);
-        self.read_only_settings.lock().unwrap().remove(&sandbox.id);
+        let _ = std::fs::remove_dir_all(paths::links_dir(&sandbox.id)?);
         registry::remove(&sandbox.id)
     }
 }
@@ -300,6 +326,7 @@ fn create_container(
     gateway: Ipv4Addr,
     image: &str,
     workspace: &Workspace,
+    read_write: &[Mount],
 ) -> Result<()> {
     let mount = format!("{}:{CONTAINER_MOUNT_DIR}", paths::sandbox_dir(id)?.display());
     let path = workspace.path.display().to_string();
@@ -324,15 +351,14 @@ fn create_container(
     args.extend(["--cap-drop", "NET_RAW", "-v", &mount]);
     args.extend(["--mount", &workspace_mount, "-w", &path]);
     // Read-only settings: one mirror folder, linked into place by `start.sh`.
-    // Read-write settings: mounted directly, created if missing.
+    // Read-write settings: through the sandbox's links, repointed before each start.
     let mut volumes = vec![format!(
         "{}:{CONTAINER_SETTINGS_DIR}:ro",
         paths::settings_mirror_dir(id)?.display()
     )];
-    for mount in workspace.setting_mounts.iter().filter(|mount| !mount.read_only) {
-        std::fs::create_dir_all(&mount.host)?;
-        let (host, target) = (mount.host.display(), mount.container.display());
-        volumes.push(format!("{host}:{target}"));
+    for mount in read_write {
+        let link = link_path(id, &mount.container)?;
+        volumes.push(format!("{}:{}", link.display(), mount.container.display()));
     }
     for volume in &volumes {
         // `-v` separates its fields with colons.
@@ -347,6 +373,41 @@ fn create_container(
     args.extend(["--entrypoint", "sh", image, &start]);
     run_container(&args)?;
     Ok(())
+}
+
+/// The settings of `sandbox`'s config home to share; none for one made before it was kept.
+fn setting_mounts(sandbox: &Sandbox) -> Vec<Mount> {
+    match agent::get(&sandbox.agent, None) {
+        Some(provider) if !sandbox.config_home.is_empty() => provider.setting_mounts(
+            Path::new(&sandbox.config_home),
+            Path::new(&sandbox.workspace),
+        ),
+        _ => Vec::new(),
+    }
+}
+
+/// Point sandbox `id`'s links at `read_write`'s host paths (created if missing).
+/// The container mounts the links, and resolves them at every start (tested).
+fn point_links(id: &str, read_write: &[Mount]) -> Result<()> {
+    for mount in read_write {
+        std::fs::create_dir_all(&mount.host)?;
+        let link = link_path(id, &mount.container)?;
+        if let Some(parent) = link.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Made aside, then renamed over the old link.
+        let staging = link.with_file_name(".relinking");
+        let _ = std::fs::remove_file(&staging);
+        symlink(&mount.host, &staging)?;
+        std::fs::rename(&staging, &link)?;
+    }
+    Ok(())
+}
+
+/// Where the link for `container` lives on the host: the container path, under the links dir.
+fn link_path(id: &str, container: &Path) -> Result<PathBuf> {
+    let relative = container.strip_prefix("/").unwrap_or(container);
+    Ok(paths::links_dir(id)?.join(relative))
 }
 
 /// Mirror sandbox `id`'s read-only settings from the host.

@@ -21,6 +21,10 @@ pub struct Sandbox {
     /// The host directory mounted at the same path in the container.
     pub workspace: String,
     pub read_only: bool,
+    /// The agent's host config dir the sandbox uses (Claude: `CLAUDE_CONFIG_DIR` / `~/.claude`).
+    /// Empty for sandboxes made before it was kept.
+    #[serde(default)]
+    pub config_home: String,
 }
 
 pub fn list() -> Result<Vec<Sandbox>> {

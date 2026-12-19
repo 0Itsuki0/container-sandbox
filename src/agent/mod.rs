@@ -12,9 +12,9 @@ use crate::egress::{Claude, ServiceAuth};
 
 /// How the agent starts. Follows how its container is started.
 pub enum StartMode<'a> {
-    /// Container attached, no earlier session: the agent as normal.
-    Interactive,
-    /// Container attached: continue `session_id`, the detached run's conversation.
+    /// Container attached, no session to resume: a new session, as `session_id`.
+    Interactive { session_id: &'a str },
+    /// Container attached: continue the sandbox's last session, `session_id`.
     Resume { session_id: &'a str },
     /// Container detached: work `prompt` headless as `session_id`, then exit.
     Headless { prompt: &'a str, session_id: &'a str },
@@ -36,9 +36,15 @@ pub trait AgentProvider: ServiceAuth {
     /// The container's shell script: put the agent in its credential's auth mode, then exec it in `mode`.
     fn startup_script(&self, mode: &StartMode) -> String;
 
-    /// The host's global settings to share with a sandbox whose workspace is `workspace`.
-    /// Called by the CLI: it reads the CLI's environment (e.g. `CLAUDE_CONFIG_DIR`).
-    fn setting_mounts(&self, workspace: &Path) -> Result<Vec<Mount>>;
+    /// The agent's config dir on the host, from this process's environment.
+    /// Called by the CLI, so the current command's environment decides.
+    fn config_home(&self) -> Result<PathBuf>;
+
+    /// The settings under `config_home` to share with a sandbox whose workspace is `workspace`.
+    fn setting_mounts(&self, config_home: &Path, workspace: &Path) -> Vec<Mount>;
+
+    /// Whether session `session_id` of `workspace` exists under `config_home`, so it can be resumed.
+    fn session_exists(&self, config_home: &Path, workspace: &Path, session_id: &str) -> bool;
 }
 
 /// Each agent's name, and how to make it from an optional API key.

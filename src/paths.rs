@@ -1,6 +1,6 @@
 //! Where the daemon and CLI keep their files.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
@@ -35,6 +35,12 @@ pub fn sandbox_dir(id: &str) -> Result<PathBuf> {
 /// Outside `sandbox_dir`, so it's mounted on its own.
 pub fn settings_mirror_dir(id: &str) -> Result<PathBuf> {
     Ok(app_dir()?.join("settings").join(id))
+}
+
+/// Sandbox `id`'s symlinks to its read-write settings; the container mounts the links, whose
+/// targets are resolved at every start, so they can follow the config home.
+pub fn links_dir(id: &str) -> Result<PathBuf> {
+    Ok(app_dir()?.join("links").join(id))
 }
 
 /// Every sandbox.

@@ -20,7 +20,6 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::agent::Mount;
 use crate::egress::Egress;
 use crate::paths;
 use sandbox::{Sandboxes, Workspace};
@@ -49,7 +48,7 @@ const SETTINGS_SYNC: Duration = Duration::from_secs(1);
 pub enum Request {
     /// Create sandbox `name` (or a new uuid) if missing, and write its `start.sh`.
     /// `detach`: the task for a headless run. `workspace`: mounted at the same path.
-    /// `setting_mounts`: from the CLI's environment; used when the sandbox is created.
+    /// `config_home`: the agent's host config dir, chosen by the CLI.
     Run {
         name: Option<String>,
         agent: String,
@@ -57,7 +56,7 @@ pub enum Request {
         detach: Option<String>,
         workspace: PathBuf,
         read_only: bool,
-        setting_mounts: Vec<Mount>,
+        config_home: PathBuf,
     },
     Stop { id: String },
     Rm { id: String },
@@ -83,6 +82,7 @@ pub struct SandboxStatus {
     pub created: String,
     pub workspace: String,
     pub read_only: bool,
+    pub config_home: String,
 }
 
 /// Run the daemon until it's idle for `IDLE_EXIT`.
@@ -201,12 +201,12 @@ fn handle_request(sandboxes: &Sandboxes, request: Request) -> Result<Reply> {
             detach,
             workspace,
             read_only,
-            setting_mounts,
+            config_home,
         } => {
             let workspace = Workspace {
                 path: workspace,
                 read_only,
-                setting_mounts,
+                config_home,
             };
             let (id, running) = sandboxes.prepare_run(
                 name,
