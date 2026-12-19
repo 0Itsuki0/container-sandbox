@@ -1,0 +1,36 @@
+//! Where the daemon and CLI keep their files.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+
+/// `~/Library/Application Support/container-sandbox`.
+pub fn app_dir() -> Result<PathBuf> {
+    let home = std::env::var("HOME").context("HOME is not set")?;
+    Ok(Path::new(&home).join("Library/Application Support/container-sandbox"))
+}
+
+/// The daemon's Unix socket.
+pub fn socket() -> Result<PathBuf> {
+    Ok(app_dir()?.join("daemon.sock"))
+}
+
+/// Held by the running daemon, so only one runs.
+pub fn lock() -> Result<PathBuf> {
+    Ok(app_dir()?.join("daemon.lock"))
+}
+
+/// The daemon's stdout and stderr.
+pub fn log() -> Result<PathBuf> {
+    Ok(app_dir()?.join("daemon.log"))
+}
+
+/// Mounted into every container: the CA and the `xdg-open` helper.
+pub fn mount() -> Result<PathBuf> {
+    Ok(app_dir()?.join("mount"))
+}
+
+/// The running sandboxes.
+pub fn registry() -> Result<PathBuf> {
+    Ok(app_dir()?.join("sandboxes.json"))
+}

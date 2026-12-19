@@ -1,9 +1,12 @@
 //! Running sandboxes, in `~/Library/Application Support/container-sandbox/sandboxes.json`.
+//! Written by the daemon only.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
+
+use crate::paths;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Sandbox {
@@ -12,18 +15,13 @@ pub struct Sandbox {
     pub container_id: String,
 }
 
-pub fn path() -> Result<PathBuf> {
-    let home = std::env::var("HOME").context("HOME is not set")?;
-    Ok(Path::new(&home).join("Library/Application Support/container-sandbox/sandboxes.json"))
-}
-
 pub fn list() -> Result<Vec<Sandbox>> {
-    read(&path()?)
+    read(&paths::registry()?)
 }
 
 /// Record `sandbox`, replacing any entry with the same id.
 pub fn add(sandbox: Sandbox) -> Result<()> {
-    let path = path()?;
+    let path = paths::registry()?;
     let mut sandboxes = read(&path)?;
     sandboxes.retain(|existing| existing.id != sandbox.id);
     sandboxes.push(sandbox);
@@ -31,7 +29,7 @@ pub fn add(sandbox: Sandbox) -> Result<()> {
 }
 
 pub fn remove(id: &str) -> Result<()> {
-    let path = path()?;
+    let path = paths::registry()?;
     let mut sandboxes = read(&path)?;
     sandboxes.retain(|existing| existing.id != id);
     write(&path, &sandboxes)

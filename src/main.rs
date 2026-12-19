@@ -1,64 +1,51 @@
 mod cli;
 
-use std::net::Ipv4Addr;
-
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use cli::Cli;
-use container_sandbox::agent;
-use container_sandbox::egress::{Egress, Subnet};
-use container_sandbox::registry::{self, Sandbox};
+use container_sandbox::daemon::{self, MOUNT, OPEN_URL_PORT, PROXY_PORT};
+use container_sandbox::paths;
 
 const SANDBOX_ID: &str = "default";
-/// Fixed like sbx's proxy; filtered to the container network so the LAN can't use it.
-const PROXY_BIND: &str = "0.0.0.0:3128";
-const CONTAINER_SUBNET: Subnet = Subnet {
-    network: Ipv4Addr::new(192, 168, 65, 0),
-    prefix: 24,
-};
-/// The proxy as the container sees it: the Mac on the `default` container network.
-const PROXY_URL: &str = "http://192.168.65.1:3128";
-/// Where the per-run CA is mounted in the container.
-const MOUNT: &str = "/mnt/container-sandbox";
 
 // Maybe forwarding all additional arguments directly to container, such as app storage and etc.
 fn main() -> Result<()> {
     // let _cli = Cli::parse();
+    if std::env::args().nth(1).as_deref() == Some("daemon") {
+        return daemon::run();
+    }
 
     let agent = "claude";
     // Some: API key mode. None: OAuth (`/login` in the container, kept in Keychain).
     let api_key: Option<&str> = None;
 
-    let provider = agent::get(agent, api_key).with_context(|| format!("unsupported agent: {agent}"))?;
-    let egress = Egress::start(vec![provider.clone()], PROXY_BIND.parse()?, CONTAINER_SUBNET, SANDBOX_ID)?;
-    // After `start`: the provider now holds the credential Keychain kept, if any.
-    let script = provider.startup_script();
-    let files = tempfile::tempdir()?;
-    std::fs::write(files.path().join("ca.pem"), egress.ca_cert_pem())?;
+    // Kept until the container exits: dropping it tells the daemon to tear the sandbox down.
+    let session = daemon::launch(SANDBOX_ID, agent, api_key)?;
+    let launched = &session.launched;
+    let proxy = format!("http://{}:{PROXY_PORT}", launched.gateway);
+    let open_url = format!("http://{}:{OPEN_URL_PORT}", launched.gateway);
+    let mount = format!("{}:{MOUNT}", paths::mount()?.display());
+    // `xdg-open` on PATH; also set as BROWSER below.
+    let script = format!("export PATH={MOUNT}/bin:$PATH\n{}", launched.startup_script);
 
-    registry::add(Sandbox {
-        id: SANDBOX_ID.into(),
-        agent: agent.into(),
-        container_id: SANDBOX_ID.into(),
-    })?;
-    let mount = format!("{}:{MOUNT}", files.path().display());
     let status = std::process::Command::new("container")
-        .args(["run", "-it", "--rm", "--name", SANDBOX_ID, "-v", &mount])
-        .args(["-e", &format!("HTTPS_PROXY={PROXY_URL}")])
-        .args(["-e", &format!("HTTP_PROXY={PROXY_URL}")])
-        .args(["-e", &format!("https_proxy={PROXY_URL}")])
-        .args(["-e", &format!("http_proxy={PROXY_URL}")])
+        .args(["run", "-it", "--rm", "--name", SANDBOX_ID])
+        .args(["--network", &launched.network, "--cap-drop", "NET_RAW", "-v", &mount])
+        .args(["-e", &format!("HTTPS_PROXY={proxy}")])
+        .args(["-e", &format!("HTTP_PROXY={proxy}")])
+        .args(["-e", &format!("https_proxy={proxy}")])
+        .args(["-e", &format!("http_proxy={proxy}")])
         .args(["-e", &format!("NODE_EXTRA_CA_CERTS={MOUNT}/ca.pem")])
-        .args(["--entrypoint", "sh", provider.image(), "-c", &script])
+        .args(["-e", &format!("BROWSER={MOUNT}/bin/xdg-open")])
+        .args(["-e", &format!("CONTAINER_SANDBOX_OPEN_URL={open_url}")])
+        .args(["--entrypoint", "sh", &launched.image, "-c", &script])
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit())
         .status()
         .context("failed to run `container`");
-    // `process::exit` skips destructors: clean up first.
-    registry::remove(SANDBOX_ID)?;
-    drop(egress);
-    drop(files);
+    // `process::exit` skips destructors: end the session first.
+    drop(session);
     let status = status?;
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
