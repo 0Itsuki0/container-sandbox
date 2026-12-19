@@ -1,8 +1,8 @@
-//! The proxy core: answers CONNECT, tunnels what no hook intercepts, runs the hooks on the rest.
+//! The proxy core: answers CONNECT, tunnels what no auth intercepts, runs its hooks on the rest.
 
 use std::convert::Infallible;
-use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::thread;
 
 use anyhow::{Context, Result};
@@ -26,30 +26,55 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use super::ca::Ca;
 use super::keychain;
-use super::service_auth::{Body, RealCredential, ServiceAuth, full};
+use super::service_auth::{Body, ServiceAuth, full};
 
 /// A running proxy. Dropping it stops the proxy.
 pub struct Egress {
     addr: SocketAddr,
     ca_pem: String,
-    credential_file: Option<(&'static str, String)>,
     shutdown: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
-struct State<S> {
-    service: S,
+/// An IPv4 subnet, e.g. `192.168.65.0/24`.
+#[derive(Clone, Copy, Debug)]
+pub struct Subnet {
+    pub network: Ipv4Addr,
+    pub prefix: u8,
+}
+
+impl Subnet {
+    fn contains(&self, ip: IpAddr) -> bool {
+        let IpAddr::V4(ip) = ip else { return false };
+        let mask = u32::MAX.checked_shl(32 - u32::from(self.prefix)).unwrap_or(0);
+        u32::from(ip) & mask == u32::from(self.network) & mask
+    }
+}
+
+struct State {
+    auths: Vec<Arc<dyn ServiceAuth>>,
+    allow: Subnet,
     ca: Ca,
     upstream_tls: TlsConnector,
     sandbox_id: String,
-    cred: RwLock<Option<RealCredential>>,
+}
+
+impl State {
+    /// Keychain account for `auth`'s credential in this sandbox.
+    fn account(&self, auth: &dyn ServiceAuth) -> String {
+        format!("{}/{}", self.sandbox_id, auth.service())
+    }
 }
 
 impl Egress {
-    /// Start proxying on `bind` in a background thread. `sandbox_id` keys the credential in Keychain.
-    pub fn start<S: ServiceAuth>(service: S, bind: SocketAddr, sandbox_id: &str) -> Result<Self> {
-        let cred = keychain::load(sandbox_id)?;
-        let credential_file = cred.as_ref().and_then(|cred| service.credential_file(cred));
+    /// Start proxying for `auths` on `bind` in a background thread, for peers in `allow` only.
+    /// An auth without a credential gets the one Keychain kept from its last launch in `sandbox_id`.
+    pub fn start(
+        auths: Vec<Arc<dyn ServiceAuth>>,
+        bind: SocketAddr,
+        allow: Subnet,
+        sandbox_id: &str,
+    ) -> Result<Self> {
         let ca = Ca::new()?;
         let ca_pem = ca.pem();
 
@@ -58,12 +83,19 @@ impl Egress {
         let addr = listener.local_addr()?;
 
         let state = Arc::new(State {
-            service,
+            auths,
+            allow,
             ca,
             upstream_tls: upstream_tls()?,
             sandbox_id: sandbox_id.to_owned(),
-            cred: RwLock::new(cred),
         });
+        for auth in &state.auths {
+            if auth.credential().is_none()
+                && let Some(cred) = keychain::load(&state.account(auth.as_ref()))?
+            {
+                auth.set_credential(cred);
+            }
+        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -73,7 +105,6 @@ impl Egress {
         Ok(Self {
             addr,
             ca_pem,
-            credential_file,
             shutdown: Some(shutdown),
             thread: Some(thread),
         })
@@ -86,13 +117,6 @@ impl Egress {
     /// The CA certificate (PEM) the container must trust.
     pub fn ca_cert_pem(&self) -> &str {
         &self.ca_pem
-    }
-
-    /// The placeholder credentials file to pre-write in the container, when a credential exists.
-    pub fn credential_file(&self) -> Option<(&str, &str)> {
-        self.credential_file
-            .as_ref()
-            .map(|(path, content)| (*path, content.as_str()))
     }
 }
 
@@ -125,9 +149,9 @@ fn status(code: StatusCode) -> Response<Body> {
     res
 }
 
-async fn serve<S: ServiceAuth>(
+async fn serve(
     listener: std::net::TcpListener,
-    state: Arc<State<S>>,
+    state: Arc<State>,
     mut stop: oneshot::Receiver<()>,
 ) {
     let Ok(listener) = TcpListener::from_std(listener) else {
@@ -137,7 +161,10 @@ async fn serve<S: ServiceAuth>(
         tokio::select! {
             _ = &mut stop => return,
             accepted = listener.accept() => {
-                let Ok((stream, _)) = accepted else { continue };
+                let Ok((stream, peer)) = accepted else { continue };
+                if !state.allow.contains(peer.ip()) {
+                    continue;
+                }
                 let state = state.clone();
                 tokio::spawn(async move {
                     let service = service_fn(move |req| handle(state.clone(), req));
@@ -152,8 +179,8 @@ async fn serve<S: ServiceAuth>(
 }
 
 /// Answer one proxy request: CONNECT opens a tunnel, anything else is plain HTTP.
-async fn handle<S: ServiceAuth>(
-    state: Arc<State<S>>,
+async fn handle(
+    state: Arc<State>,
     req: Request<Incoming>,
 ) -> Result<Response<Body>, Infallible> {
     if req.method() != Method::CONNECT {
@@ -169,10 +196,12 @@ async fn handle<S: ServiceAuth>(
         };
         let client = TokioIo::new(upgraded);
         let host = authority.host().to_owned();
-        let _ = if authority.port_u16() == Some(443) && state.service.intercepts(&host) {
-            intercept(state, client, host).await
-        } else {
-            tunnel(client, &authority).await
+        let auth = state.auths.iter().find(|auth| auth.intercepts(&host)).cloned();
+        let _ = match auth {
+            Some(auth) if authority.port_u16() == Some(443) => {
+                intercept(state, auth, client, host).await
+            }
+            _ => tunnel(client, &authority).await,
         };
     });
     Ok(status(StatusCode::OK))
@@ -201,9 +230,10 @@ async fn tunnel(mut client: TokioIo<Upgraded>, authority: &Authority) -> Result<
     Ok(())
 }
 
-/// Terminate TLS for `host` and send each request through the hooks.
-async fn intercept<S: ServiceAuth>(
-    state: Arc<State<S>>,
+/// Terminate TLS for `host` and send each request through `auth`'s hooks.
+async fn intercept(
+    state: Arc<State>,
+    auth: Arc<dyn ServiceAuth>,
     client: TokioIo<Upgraded>,
     host: String,
 ) -> Result<()> {
@@ -213,9 +243,10 @@ async fn intercept<S: ServiceAuth>(
     // One upstream connection per client connection, reused across its requests.
     let upstream = Arc::new(Mutex::new(None));
     let service = service_fn(move |req| {
-        let (state, host, upstream) = (state.clone(), host.clone(), upstream.clone());
+        let (state, auth) = (state.clone(), auth.clone());
+        let (host, upstream) = (host.clone(), upstream.clone());
         async move {
-            let res = forward(&state, &host, &upstream, req).await;
+            let res = forward(&state, auth.as_ref(), &host, &upstream, req).await;
             Ok::<_, Infallible>(res.unwrap_or_else(|_| status(StatusCode::BAD_GATEWAY)))
         }
     });
@@ -225,8 +256,9 @@ async fn intercept<S: ServiceAuth>(
     Ok(())
 }
 
-async fn forward<S: ServiceAuth>(
-    state: &State<S>,
+async fn forward(
+    state: &State,
+    auth: &dyn ServiceAuth,
     host: &str,
     upstream: &Mutex<Option<SendRequest<Body>>>,
     req: Request<Incoming>,
@@ -239,10 +271,8 @@ async fn forward<S: ServiceAuth>(
         .path_and_query(path)
         .build()?;
 
-    let cred = state.cred.read().unwrap().clone();
-    let mut req = state
-        .service
-        .on_request(Request::from_parts(parts, body.boxed()), cred.as_ref())
+    let mut req = auth
+        .on_request(Request::from_parts(parts, body.boxed()))
         .await?;
     let uri = req.uri().clone();
     // The upstream connection already targets `host`: send origin form.
@@ -260,15 +290,15 @@ async fn forward<S: ServiceAuth>(
     let res = sender.send_request(req).await?.map(BodyExt::boxed);
     drop(upstream);
 
-    let (res, issued) = state.service.on_response(&uri, res, cred.as_ref()).await?;
+    let (res, issued) = auth.on_response(&uri, res).await?;
+    // Kept for the next launch; this one already holds it in memory.
     if let Some(issued) = issued {
-        keychain::save(&state.sandbox_id, &issued)?;
-        *state.cred.write().unwrap() = Some(issued);
+        keychain::save(&state.account(auth), &issued)?;
     }
     Ok(res)
 }
 
-async fn connect_upstream<S>(state: &State<S>, host: &str) -> Result<SendRequest<Body>> {
+async fn connect_upstream(state: &State, host: &str) -> Result<SendRequest<Body>> {
     let tcp = TcpStream::connect((host, 443)).await?;
     let tls = state
         .upstream_tls
@@ -277,4 +307,19 @@ async fn connect_upstream<S>(state: &State<S>, host: &str) -> Result<SendRequest
     let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
     tokio::spawn(connection);
     Ok(sender)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subnet_contains_only_its_addresses() {
+        let subnet = Subnet { network: Ipv4Addr::new(192, 168, 65, 0), prefix: 24 };
+        assert!(subnet.contains(Ipv4Addr::new(192, 168, 65, 5).into()));
+        assert!(!subnet.contains(Ipv4Addr::new(192, 168, 1, 5).into()));
+        assert!(!subnet.contains("::1".parse().unwrap()));
+        let all = Subnet { network: Ipv4Addr::UNSPECIFIED, prefix: 0 };
+        assert!(all.contains(Ipv4Addr::new(10, 0, 0, 1).into()));
+    }
 }

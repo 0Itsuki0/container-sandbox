@@ -1,6 +1,7 @@
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
+use std::pin::Pin;
 use std::time::SystemTime;
 
 use anyhow::Result;
@@ -12,27 +13,33 @@ use serde::{Deserialize, Serialize};
 /// A request or response body passing through the proxy.
 pub type Body = BoxBody<Bytes, hyper::Error>;
 
-pub trait ServiceAuth: Send + Sync + 'static {
+/// Boxed so `ServiceAuth` can be used as `&dyn`.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// A service whose credential the proxy injects. Holds its own credential in memory.
+pub trait ServiceAuth: Send + Sync {
+    /// The service's name, e.g. `"anthropic"`. Keys its credential in Keychain.
+    fn service(&self) -> &'static str;
+
     /// Whether to terminate TLS for `host`. Decided at CONNECT, before any request is visible.
     fn intercepts(&self, host: &str) -> bool;
 
+    /// The credential held in memory.
+    fn credential(&self) -> Option<RealCredential>;
+
+    /// Replace the credential held in memory, e.g. with the one Keychain kept from the last launch.
+    fn set_credential(&self, cred: RealCredential);
+
     /// Rewrite an outbound request: placeholder → real. The URI is absolute (`https://host/path`).
-    fn on_request(
-        &self,
-        req: Request<Body>,
-        cred: Option<&RealCredential>,
-    ) -> impl Future<Output = Result<Request<Body>>> + Send;
+    fn on_request<'a>(&'a self, req: Request<Body>) -> BoxFuture<'a, Result<Request<Body>>>;
 
-    /// Rewrite a response: real → placeholder. Returns the credential a login or refresh issued.
-    fn on_response(
-        &self,
-        uri: &Uri,
+    /// Rewrite a response: real → placeholder. Returns the credential a login or refresh issued,
+    /// already held in memory, so the caller can keep it for the next launch.
+    fn on_response<'a>(
+        &'a self,
+        uri: &'a Uri,
         res: Response<Body>,
-        cred: Option<&RealCredential>,
-    ) -> impl Future<Output = Result<(Response<Body>, Option<RealCredential>)>> + Send;
-
-    /// The placeholder credentials file to pre-write in the container: path under home, content.
-    fn credential_file(&self, cred: &RealCredential) -> Option<(&'static str, String)>;
+    ) -> BoxFuture<'a, Result<(Response<Body>, Option<RealCredential>)>>;
 }
 
 /// The real secret, held on the host. The container only ever sees placeholders.
