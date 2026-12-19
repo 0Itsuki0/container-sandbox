@@ -9,62 +9,45 @@ An analog of docker sandbox.
 ### Overview
 
 - one daemon per machine, like sbx (`sbx daemon start`); holds everything below
-    - unlike sbx: exits when the last session ends
+    - unlike sbx: exits 2s after it's idle (no connection, no sandbox container running)
     - same binary: `container-sandbox daemon`
     - started by the CLI on demand, own process group (Ctrl-C in the terminal doesn't reach it)
     - one at a time: holds `daemon.lock`
-    - CLI ↔ daemon: Unix socket `daemon.sock`
-    - owns: proxy, open-url, sandbox networks, registry, Keychain writes
+    - CLI ↔ daemon: Unix socket `daemon.sock`; one connection per CLI command
+    - owns: proxy, open-url, sandbox containers and networks, registry, Keychain writes
+- sandboxes persist: see [Persistent Sandboxes](#persistent-sandboxes)
 - one `--internal` network per sandbox: `container-sandbox-<id>`
 - files: `~/Library/Application Support/container-sandbox/`
     - `daemon.sock`, `daemon.lock`, `daemon.log`
-    - `sandboxes.json`: running sandboxes `{id, agent, container_id}`
-    - `mount/`: mounted into every container at `/mnt/container-sandbox` (`ca.pem`, `bin/xdg-open`)
+    - `sandboxes.json`: every sandbox `{id, agent, image, created, session_id, workspace, read_only}`; `id` is also the container id (`--name <id>`)
+    - `sandboxes/<id>/`: mounted into that sandbox's container at `/mnt/container-sandbox` (`ca.pem`, `bin/xdg-open`, `start.sh`)
+        - one per sandbox: a sandbox can't read another's `start.sh` (its task)
 
 ### Lifecycle
 
 - start: on demand, when a CLI finds no daemon
-    - `main`: `connect_or_start_daemon()`, then `open_session(connection, …)`
+    - each command: `connect_or_start_daemon()` → `open_session(connection, request)` … `close_session(session)`
     - nothing answers on `daemon.sock` → spawns `container-sandbox daemon` (own process group), retries for 5s
 - the daemon process holds `daemon.lock`, not the CLI that started it
-    - CLI 1 starts it, CLI 2 joins, CLI 1 exits → only CLI 1's sandbox is torn down; daemon and lock stay
-    - a second daemon finds the lock held and exits immediately
-- stop: when the last session ends
-    - counts open sessions; at zero: removes `daemon.sock`, exits; the OS releases the lock
-    - race: a CLI connecting at that moment loses its connection → `main` retries once, which starts a new daemon
-- crash / kill
-    - running sandboxes break: their CA and routes are gone; relaunch them
-    - next start: registry leftovers are torn down (container stopped, network deleted, entry removed)
-- update: a rebuilt binary doesn't replace a running daemon; it's replaced when its last session ends
+    - CLI 1 starts it, CLI 2 joins, CLI 1 exits → daemon and lock stay
+    - a new daemon waits for the lock while another runs or exits, then takes over
+- running: a connection stays open until its CLI is done (an attached run: until the agent exits)
+- stop: the daemon decides, in its accept loop
+    - idle = no open connection and no sandbox container running (checked every 2s)
+    - idle for 2s (`IDLE_EXIT`): removes `daemon.sock`, serves anything that connected just before, exits
+    - served something → re-creates the socket, keeps running
+    - a CLI arriving after the removal starts a new daemon, which waits for the lock
+    - the 2s: a relaunch reuses the daemon; a daemon that never gets a request ends
+- start / crash recovery
+    - registry entries whose container is gone are dropped (network, Keychain, files)
+    - every sandbox gets its proxy route and this daemon's CA (`sandboxes/<id>/ca.pem`)
+    - a sandbox still running from a dead daemon read the old CA at start → relaunch it
+- update: a rebuilt binary doesn't replace a running daemon; it's replaced once idle
 - code
-    - `daemon/mod.rs`: the daemon process (`run`, sessions, mount dir, request / reply types)
-    - `daemon/client.rs`: the CLI side (`connect_or_start_daemon`, `open_session`, `Session`)
-    - `daemon/sandbox.rs`: one sandbox's setup / teardown (network, proxy route, registry)
+    - `daemon/mod.rs`: the daemon process (`run`, connections, request / reply types)
+    - `daemon/client.rs`: the CLI side (`connect_or_start_daemon`, `open_session`, `close_session`)
+    - `daemon/sandbox.rs`: sandboxes (create, run, stop, rm, prune, ls, reconcile against `container`)
     - `daemon/open_url.rs`: open-url and login callback forwarding
-
-### Launch flow
-
-1. CLI connects to `daemon.sock`; if nothing answers, starts the daemon and retries (5s)
-2. CLI sends `{id, agent, api_key}`
-3. daemon:
-    - `agent::get(agent, api_key)` → provider (holds its own credential)
-    - `container network create --internal container-sandbox-<id>`
-    - reads subnet + gateway from `container network ls --format json`
-    - registers the sandbox with the proxy (subnet → auths); auths without a credential get Keychain's
-    - writes the registry
-    - replies `{network, gateway, image, startup_script}`
-4. CLI runs `container run -it --rm --name <id> --network <network> --cap-drop NET_RAW -v mount:/mnt/container-sandbox`
-    - env: `HTTPS_PROXY` / `HTTP_PROXY` (both cases) = `http://<gateway>:3128`
-    - env: `NODE_EXTRA_CA_CERTS`, `BROWSER`, `CONTAINER_SANDBOX_OPEN_URL`
-    - entrypoint `sh -c`: `PATH=/mnt/container-sandbox/bin:$PATH`, then the provider's startup script
-5. CLI keeps the socket connection open until the container exits
-6. connection closes (exit or CLI killed) → daemon tears down:
-    - removes the proxy route
-    - `container stop <id>`
-    - `container network delete`
-    - registry entry
-7. daemon start: registry leftovers from a dead daemon are torn down the same way
-    - reason: their containers trust a CA that no longer exists
 
 ### Network
 
@@ -93,6 +76,17 @@ An analog of docker sandbox.
 | internal → Mac's LAN IP | **reachable** |
 | `sudo ip addr add` / `del` in the container | refused |
 | full flow (daemon, network, proxy, key mode, open-url rejects `file://`, teardown) | works |
+| CLI 1 starts daemon, CLI 2 joins, CLI 1 exits | daemon stays for CLI 2 |
+| relaunch 0.5s after the last session | same daemon reused |
+| reopen right around the idle exit (1.9s – 2.2s, 7 times) | 7/7 ok |
+| two CLIs start at once, no daemon | both ok, one daemon |
+| idle 2s after the last session | daemon exits, lock released |
+| `run --detach`: headless task, container stops when done | ok; daemon stays while it runs |
+| `ls` / `prune` / agent mismatch refused | ok |
+| `container rm` by hand → next command drops the entry, network, files | ok |
+| attach while detached task runs → asks; `n` leaves it | ok |
+| attach after the detached task → `claude --resume <session id>` attached | ok |
+| workspace: same-path mount, working directory, `--ro`, refused from another directory / other `--ro` | ok |
 
 - attention: the container reaches any Mac service bound to `0.0.0.0` via the LAN IP. Bind those to `127.0.0.1`.
 - macOS Local Network privacy: the daemon talks over the container bridge (a local network), so macOS may ask once to allow it. Not seen in tests.
@@ -117,7 +111,7 @@ trait ServiceAuth {
 /// An agent is its own service's auth, plus how it starts in the container.
 trait AgentProvider: ServiceAuth {
     fn image(&self) -> &'static str;
-    fn startup_script(&self) -> String;         // placeholder for its credential, then exec the agent
+    fn startup_script(&self, mode: &StartMode) -> String;  // placeholder for its credential, then exec the agent in `mode`
 }
 
 enum RealCredential {
@@ -165,7 +159,7 @@ enum RealCredential {
 | `on_request` | `platform.claude.com/v1/oauth/token` | any | `accept-encoding: identity` |
 | `on_request` | token endpoint (refresh) | `OAuth` | body: placeholder refresh token → real (string replace: JSON or form) |
 | `on_response` | token endpoint | — | tokens → placeholders, keep `expires_in`; saved to Keychain before Claude sees it |
-| `startup_script` | — | `ApiKey` | `~/.claude/settings.json`: `"apiKeyHelper": "echo proxy-managed"` |
+| `startup_script` | — | `ApiKey` | `export ANTHROPIC_API_KEY=sk-ant-api03-proxy-managed` (Claude asks once to use it, like on the host) |
 | `startup_script` | — | `OAuth` | `~/.claude/.credentials.json`: placeholders, real `expiresAt` (ms), `scopes` |
 | `startup_script` | — | none | nothing → `/login` |
 
@@ -176,7 +170,7 @@ enum RealCredential {
 
 - rules from sbx's `open-url@1` spec
 - container side
-    - `xdg-open` on `PATH` + `BROWSER` → same helper (`mount/bin/xdg-open`)
+    - `xdg-open` on `PATH` + `BROWSER` → same helper (`sandboxes/<id>/bin/xdg-open`)
     - exactly one URL argument
     - POSTs to `http://<gateway>:3129` (bypasses the proxy), exit 0 only if accepted
     - fails → prints the URL, exit 1
@@ -206,6 +200,139 @@ enum RealCredential {
     - or: cooperating sandboxes share one network (direct, any protocol, exposes every service; attribution by container IP)
 - containers without `curl` can't use the open-url helper
 - containers without `bash` can't receive login callbacks
+
+## Persistent Sandboxes
+
+### Why persist
+
+- unfinished work lives in the sandbox
+    - environment the agent built: dependencies, build outputs, databases, images built inside, services
+    - (sbx: unmerged git worktree changes, removed only by `sbx rm`)
+- the agent's memory of the task: conversation history, plans → `claude --resume` next day
+- running without a terminal: detached runs; the sandbox needs its own lifetime, not the CLI's
+- setup cost paid once: image unpack, first-run setup, installs
+- same reasons sbx keeps sandboxes (`sbx ls`: `my-sandbox  claude  ● running …  8h`; `stop` without removing; `rm` / `prune`)
+
+### Commands
+
+- clap subcommands; `daemon` is hidden (started by the CLI)
+- `run <agent> [--name <id>] [--detach <task>] [--ro]`: create if missing, then start it attached, or detached with `--detach`
+    - `<agent>`: `agent::get` name (`claude`, …), like `sbx run claude`
+    - no `--name` → uuid
+    - agent is fixed at create, kept in the registry
+    - existing sandbox: `<agent>` must match the registry, otherwise refused
+    - reason: the container's image and its credential placeholders belong to that agent
+- `stop <id>`: stop the container, keep it
+- `rm <id>`: stop if running, then remove container, network, Keychain entries, registry entry (same as `sbx rm`)
+- `prune`: `rm` every stopped sandbox
+- `ls`: every sandbox, running or stopped: id, agent, status, created, workspace
+
+### Container
+
+- one agent per sandbox, and it is the container's main process
+    - the container runs the agent, not a shell
+    - agent exits → container stops; its state stays for the next `run`
+    - no keep-alive process needed
+- created once: `container create -t -i --name <id> --network container-sandbox-<id> --cap-drop NET_RAW -v sandboxes/<id>:/mnt/container-sandbox -e … --entrypoint sh <image> /mnt/container-sandbox/start.sh`
+    - entrypoint, env, mounts, TTY are fixed at create; `container start` takes no options
+    - env fixed at create stays valid: proxy / open-url point at the sandbox's own gateway (network persists with the sandbox); CA path never changes
+- each `run`: the daemon rewrites `sandboxes/<id>/start.sh`, then the CLI runs `container start -a -i <id>`
+    - `start.sh` = the provider's startup script: placeholder with the current `expiresAt`, `ANTHROPIC_API_KEY` placeholder if the shell has a key, then `exec` the agent
+    - reason: fresh credential state every run while the container keeps its filesystem
+    - tested: TTY attaches (`/dev/pts/0`), container stops when the main process exits, the next `start` runs the rewritten file
+    - untested: typed input at a real keyboard through `start -a -i`
+- Claude's mode follows the container's: started attached (`-a -i`) → Claude runs as normal; started detached → Claude runs headless
+- detached run: headless, with a known session id
+    - `run … --detach <task>` → `start.sh` runs `claude -p --session-id <uuid> "<task>"`; `container start` without `-a`
+    - session id: generated by the daemon, kept in the registry
+    - headless: interactive Claude with no one attached just waits for input; `-p` works the task and exits → container stops
+- attaching to a detached sandbox: stop, then resume
+    - Apple `container` has no `attach` (tested: `container start -a -i` on a running container → `Error: attach is currently unsupported on already running containers`)
+    - `run <agent> --name <id>` on a running detached sandbox: asks before interrupting the task, then `container stop`, then `container start -a -i` with `start.sh` running `claude --resume <session-id>`
+    - kept: the conversation (Claude writes it to `~/.claude/projects/…` as it goes, in the persisted filesystem)
+    - lost: in-flight work (a running tool call, a half-applied edit), processes the agent started
+    - finished detached sandbox (stopped): `run <agent> --name <id>` resumes the same session attached, no stop needed
+- per-agent argv by mode, like sbx's `agent-sessions@1` (`prompt: ["-p", "--", "{{.Prompt}}"]`, `resume: ["--resume", "{{.SessionID}}"]`)
+    - `AgentProvider::startup_script(mode)`; mode: interactive / headless prompt + session id / resume session id
+    - each agent has its own (Codex: `codex resume`)
+    - would need something in between (tmux in the container, or a relay)
+- image update: an existing sandbox keeps its image until `rm`; a new sandbox gets the latest
+
+### Workspace
+
+- the directory `run` is launched from is mounted into the container at the same path, like sbx
+    - and is the container's working directory: the agent starts there
+    - parent directories are empty placeholders (tested: a sibling file on the Mac isn't visible)
+- `--ro`: mounted read-only (tested: writes fail with `Read-only file system`)
+- read-write: the agent writes as `agent`; on the Mac the files belong to you (tested)
+- fixed at create, like the agent: mounts can't change after `container create`
+    - `run` from another directory, or with a different `--ro`, is refused
+- `--mount type=virtiofs,source=<path>,target=<path>[,readonly]` + `-w <path>`
+    - a path with a comma is refused: `--mount` separates fields with commas
+- only the current directory for now; global settings (e.g. `~/.claude`) later
+
+### Network
+
+- created with the sandbox, deleted by `rm`
+- the proxy routes by the sandbox's subnet
+
+### Registry
+
+- the only record of sandboxes that exist but aren't running
+- `sandboxes.json`: `{id, agent, image, created, session_id, workspace, read_only}`
+    - `session_id`: the detached run's session, for `--resume`
+- written by the daemon only (create, `rm`)
+- `ls`: registry + `container ls` for status
+- `container` is the truth; the registry can go stale: a user can `container rm` or `container stop` directly
+- checked against `container ls -a` / `container network ls` on every registry use (`run`, `ls`, `stop`, `rm`, daemon start)
+    - container gone (user ran `container rm`) → the sandbox is gone: delete its network, Keychain entries, registry entry
+        - reason: deleting the container deletes the sandbox's state; nothing left to resume
+        - `run --name <id>` afterwards creates a new sandbox
+    - container stopped outside the CLI → status `stopped`; `run` starts it
+    - network gone, container still there: can't happen
+        - `container network delete` refuses while any container refers to it, stopped or running (tested)
+        - so `rm` deletes the container first, then the network
+
+### Credentials
+
+- Keychain entries per sandbox (`<id>/<service>`) already outlive a run
+- `rm` deletes them
+- CA per daemon run: `sandboxes/<id>/ca.pem` is rewritten; the agent reads it at each `start` (`NODE_EXTRA_CA_CERTS`)
+    - an agent still running when the daemon restarts keeps the old CA → relaunch the agent
+
+### API key vs OAuth
+
+- same experience as running `claude` on the host
+- resolved from the CLI's environment on each `run`
+    - `ANTHROPIC_API_KEY` set → real key to the daemon (memory only, never Keychain); container gets `ANTHROPIC_API_KEY=<placeholder>`
+    - not set → OAuth from Keychain, or `/login`
+    - exported by `start.sh`, written fresh for each run
+- interactive, not `-p`: Claude asks once whether to use the detected key
+    - approve → key mode; proxy swaps the placeholder `x-api-key` for the real key
+    - decline → OAuth: `/login` → token endpoint → `on_response` issues `OAuth` → the auth switches from `ApiKey` to `OAuth`
+    - the choice is remembered in the container's `~/.claude.json` → asked once per sandbox
+- `RealCredential` is one-or-the-other: a decline replaces `ApiKey` with the issued `OAuth`
+- an OAuth login kept in Keychain isn't used while the shell has a key; declining asks for `/login` again
+    - same as the host: `/login` always opens the browser, even with an active credential
+- Claude's own order, for reference: `ANTHROPIC_AUTH_TOKEN` > `ANTHROPIC_API_KEY` > `apiKeyHelper` > … > `/login` OAuth
+- not `settings.json` `apiKeyHelper`: it skips the approval prompt and outranks OAuth, so it's not the host experience
+
+### Daemon lifecycle
+
+- stays up while any sandbox container is running, attached or detached
+    - reason: a detached sandbox still needs the proxy with no CLI connected
+    - running sandboxes: from `container ls`, checked by the daemon
+- exits after `IDLE_EXIT` with no session open and no sandbox container running
+- daemon start: routes for sandboxes already running (detached)
+- a container started directly with `container start` has no proxy route: run sandboxes through the CLI
+- start: reconciles the registry with `container ls`
+    - only entries whose container no longer exists are dropped
+- `rm` / `prune` delete the container before its network: `container network delete` refuses while a container refers to it
+
+### Open questions
+
+- detached sandbox in API-key mode + daemon restart: the real key lived only in the old daemon's memory → its requests fail until relaunched
+    - OAuth is unaffected: reloaded from Keychain
 
 ## Decisions
 
