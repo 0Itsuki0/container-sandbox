@@ -15,9 +15,10 @@ pub fn daemon_socket() -> Result<PathBuf> {
     Ok(app_dir()?.join("daemon.sock"))
 }
 
-/// Held by the running daemon, so only one runs.
-pub fn daemon_lock() -> Result<PathBuf> {
-    Ok(app_dir()?.join("daemon.lock"))
+/// The daemon's launchd job.
+pub fn launch_agent_plist() -> Result<PathBuf> {
+    let home = std::env::home_dir().context("could not determine the home directory")?;
+    Ok(home.join(format!("Library/LaunchAgents/{}.plist", crate::daemon::LAUNCHD_LABEL)))
 }
 
 /// The daemon's stdout and stderr.

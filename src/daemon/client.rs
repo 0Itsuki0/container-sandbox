@@ -1,17 +1,19 @@
-//! The CLI side: connect to the daemon, one session per command.
+//! The CLI side: register the daemon's launchd job, connect, one session per command.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::thread;
-use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 
-use super::{Reply, Request};
+use super::{LAUNCHD_LABEL, LAUNCHD_SOCKET, Reply, Request};
 use crate::paths;
+
+unsafe extern "C" {
+    /// POSIX `getuid(2)`: the launchd domain is per user.
+    fn getuid() -> u32;
+}
 
 /// One CLI command's connection to the daemon, until `close_session`.
 pub struct Session {
@@ -34,31 +36,91 @@ pub fn close_session(session: Session) {
     let _ = session.connection.shutdown(Shutdown::Both);
 }
 
-/// Connect to the running daemon, or start one and connect.
-pub fn connect_or_start_daemon() -> Result<UnixStream> {
+/// Connect to the daemon. launchd owns its socket and starts it on the first connection;
+/// the job is registered here first if it isn't, or if it points at another binary.
+pub fn connect_to_daemon() -> Result<UnixStream> {
+    register_launchd_job()?;
     let socket = paths::daemon_socket()?;
-    if let Ok(connection) = UnixStream::connect(&socket) {
-        return Ok(connection);
+    UnixStream::connect(&socket).with_context(|| format!("connecting to {}", socket.display()))
+}
+
+/// Write the plist and bootstrap the job, unless it's already registered as this binary.
+fn register_launchd_job() -> Result<()> {
+    let plist_path = paths::launch_agent_plist()?;
+    let plist = launchd_plist()?;
+    let target = format!("gui/{}/{LAUNCHD_LABEL}", unsafe { getuid() });
+    let registered = launchctl(&["print", &target]).is_ok();
+    if registered && std::fs::read_to_string(&plist_path).is_ok_and(|current| current == plist) {
+        return Ok(());
+    }
+    if registered {
+        // Another binary (another build path): replace it, or its daemon would answer this CLI.
+        launchctl(&["bootout", &target])?;
     }
     std::fs::create_dir_all(paths::app_dir()?)?;
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(paths::daemon_log()?)?;
-    Command::new(std::env::current_exe()?)
-        .arg("daemon")
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        // Its own process group: Ctrl-C in this terminal must not reach it.
-        .process_group(0)
-        .spawn()
-        .context("failed to start the daemon")?;
-    for _ in 0..50 {
-        thread::sleep(Duration::from_millis(100));
-        if let Ok(connection) = UnixStream::connect(&socket) {
-            return Ok(connection);
-        }
+    if let Some(dir) = plist_path.parent() {
+        std::fs::create_dir_all(dir)?;
     }
-    Err(anyhow!("the daemon did not start; see {}", paths::daemon_log()?.display()))
+    std::fs::write(&plist_path, plist)?;
+    // Left by a daemon from before launchd owned it: launchd creates the socket itself.
+    let _ = std::fs::remove_file(paths::daemon_socket()?);
+    let domain = format!("gui/{}", unsafe { getuid() });
+    launchctl(&["bootstrap", &domain, &plist_path.display().to_string()])
+}
+
+/// On demand only (no `RunAtLoad` / `KeepAlive`): launchd starts it when `daemon.sock` is connected to.
+fn launchd_plist() -> Result<String> {
+    let program = xml_escape(&std::env::current_exe()?.display().to_string());
+    let socket = xml_escape(&paths::daemon_socket()?.display().to_string());
+    let log = xml_escape(&paths::daemon_log()?.display().to_string());
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{LAUNCHD_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{program}</string>
+        <string>daemon</string>
+    </array>
+    <key>Sockets</key>
+    <dict>
+        <key>{LAUNCHD_SOCKET}</key>
+        <dict>
+            <key>SockPathName</key>
+            <string>{socket}</string>
+            <key>SockPathMode</key>
+            <integer>384</integer>
+        </dict>
+    </dict>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>{log}</string>
+    <key>StandardErrorPath</key>
+    <string>{log}</string>
+</dict>
+</plist>
+"#
+    ))
+}
+
+fn launchctl(args: &[&str]) -> Result<()> {
+    let output = Command::new("launchctl").args(args).stdin(Stdio::null()).output()?;
+    ensure!(
+        output.status.success(),
+        "`launchctl {}` failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }

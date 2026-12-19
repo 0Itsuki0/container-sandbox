@@ -1,35 +1,42 @@
 //! The daemon: one per machine, like sbx's `sandboxd`. Owns the proxy, open-url, the sandboxes'
 //! networks, containers and registry. Each CLI command is one connection: a request, a reply,
 //! then the connection stays open until the CLI is done (an attached run: until the agent exits).
-//! The daemon exits once no connection is open and no sandbox container runs, for `IDLE_EXIT`.
+//! launchd owns its socket and starts it on the first connection; it exits once no connection is
+//! open and no sandbox container runs, for `IDLE_EXIT`.
 
 mod client;
 mod mirror;
 mod open_url;
 mod sandbox;
 
-use std::fs::File;
+use std::ffi::{CString, c_char, c_int, c_void};
+use std::os::fd::FromRawFd;
+use std::ptr;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::egress::Egress;
 use crate::paths;
 use sandbox::{Sandboxes, Workspace};
 
-pub use client::{Session, close_session, connect_or_start_daemon, open_session};
+pub use client::{Session, close_session, connect_to_daemon, open_session};
 
 /// The proxy, on every sandbox network's gateway.
 pub const PROXY_PORT: u16 = 3128;
 /// The open-url listener, next to the proxy.
 pub const OPEN_URL_PORT: u16 = 3129;
+/// The daemon's launchd job; also the binary's signing identifier.
+pub const LAUNCHD_LABEL: &str = "itsuki.enjoy.container-sandbox";
+/// The socket's name in the job's plist.
+const LAUNCHD_SOCKET: &str = "Listeners";
 /// Where `paths::sandbox_dir(id)` appears in the container.
 pub const CONTAINER_MOUNT_DIR: &str = "/mnt/container-sandbox";
 /// Where `paths::settings_mirror_dir(id)` appears in the container, read-only.
@@ -85,12 +92,12 @@ pub struct SandboxStatus {
     pub config_home: String,
 }
 
-/// Run the daemon until it's idle for `IDLE_EXIT`.
+/// Run the daemon until it's idle for `IDLE_EXIT`. Started by launchd, which owns its socket and
+/// runs one instance at a time.
 pub fn run() -> Result<()> {
     std::fs::create_dir_all(paths::app_dir()?)?;
-    let lock = File::create(paths::daemon_lock()?)?;
-    // Blocks while another daemon runs or is exiting; then this one takes over.
-    lock.lock()?;
+    let listener = launchd_listener()?;
+    listener.set_nonblocking(true)?;
 
     let any = Ipv4Addr::UNSPECIFIED;
     let egress = Arc::new(Egress::start(SocketAddr::from((any, PROXY_PORT)))?);
@@ -110,10 +117,6 @@ pub fn run() -> Result<()> {
     }
 
     let open = Arc::new(Mutex::new(0usize));
-    let socket = paths::daemon_socket()?;
-    // Stale from a dead daemon; safe to remove while holding the lock.
-    let _ = std::fs::remove_file(&socket);
-    let mut listener = bind_socket(&socket)?;
     let mut idle_since = Instant::now();
     let mut next_check = Instant::now();
     loop {
@@ -129,33 +132,41 @@ pub fn run() -> Result<()> {
                     idle_since = Instant::now();
                     continue;
                 }
-                if idle_since.elapsed() < IDLE_EXIT {
-                    continue;
-                }
-                // No new CLI can reach this daemon now; one that tries starts a new daemon,
-                // which waits for this one's lock.
-                let _ = std::fs::remove_file(&socket);
-                // Connected before the removal: still this daemon's to serve.
-                let mut served = false;
-                while let Ok((connection, _)) = listener.accept() {
-                    start_connection(&sandboxes, &open, connection)?;
-                    served = true;
-                }
-                if !served {
-                    drop(lock);
+                // launchd keeps the socket listening: a connection arriving now waits for the
+                // next instance, which launchd starts for it.
+                if idle_since.elapsed() >= IDLE_EXIT {
                     return Ok(());
                 }
-                listener = bind_socket(&socket)?;
             }
             Err(error) => return Err(error.into()),
         }
     }
 }
 
-fn bind_socket(socket: &Path) -> Result<UnixListener> {
-    let listener = UnixListener::bind(socket)?;
-    listener.set_nonblocking(true)?;
-    Ok(listener)
+unsafe extern "C" {
+    /// `<launch.h>`: the sockets launchd opened for this job, by their name in the plist.
+    fn launch_activate_socket(name: *const c_char, fds: *mut *mut c_int, count: *mut usize) -> c_int;
+    fn free(pointer: *mut c_void);
+}
+
+/// The listening socket launchd opened for this job (plist `Sockets` → `LAUNCHD_SOCKET`).
+fn launchd_listener() -> Result<UnixListener> {
+    let name = CString::new(LAUNCHD_SOCKET)?;
+    let (mut fds, mut count): (*mut c_int, usize) = (ptr::null_mut(), 0);
+    // SAFETY: `name` is a valid C string; on success launchd hands over a `malloc`ed array of
+    // `count` descriptors, freed below.
+    let error = unsafe { launch_activate_socket(name.as_ptr(), &mut fds, &mut count) };
+    ensure!(
+        error == 0,
+        "no socket from launchd ({}): the daemon is started by launchd, not by hand",
+        io::Error::from_raw_os_error(error)
+    );
+    // SAFETY: `fds` holds `count` descriptors that are now this process's.
+    let descriptors = unsafe { std::slice::from_raw_parts(fds, count) }.to_vec();
+    unsafe { free(fds.cast()) };
+    let fd = *descriptors.first().context("launchd handed over no socket")?;
+    // SAFETY: a listening Unix socket launchd opened for this process, owned from here on.
+    Ok(unsafe { UnixListener::from_raw_fd(fd) })
 }
 
 /// Serve `connection` on its own thread, counted in `open` while it lasts.

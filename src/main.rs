@@ -74,7 +74,7 @@ fn run(agent: String, name: Option<String>, detach: Option<String>, read_only: b
         read_only,
         config_home,
     };
-    let (session, reply) = daemon::open_session(daemon::connect_or_start_daemon()?, &request)?;
+    let (session, reply) = daemon::open_session(daemon::connect_to_daemon()?, &request)?;
     let Reply::Run { id, running } = reply else {
         bail!("unexpected reply from the daemon");
     };
@@ -115,13 +115,13 @@ fn run(agent: String, name: Option<String>, detach: Option<String>, read_only: b
 }
 
 fn send_request(request: Request) -> Result<()> {
-    let (session, _) = daemon::open_session(daemon::connect_or_start_daemon()?, &request)?;
+    let (session, _) = daemon::open_session(daemon::connect_to_daemon()?, &request)?;
     daemon::close_session(session);
     Ok(())
 }
 
 fn ls() -> Result<()> {
-    let (session, reply) = daemon::open_session(daemon::connect_or_start_daemon()?, &Request::Ls)?;
+    let (session, reply) = daemon::open_session(daemon::connect_to_daemon()?, &Request::Ls)?;
     daemon::close_session(session);
     let Reply::Ls(sandboxes) = reply else {
         bail!("unexpected reply from the daemon");
@@ -151,7 +151,7 @@ fn run_container(args: &[&str]) -> Result<()> {
 
 /// Sandbox `id`'s config home in the registry; `None` for a new sandbox, or one made before it was kept.
 fn registered_config_home(id: &str) -> Result<Option<PathBuf>> {
-    let (session, reply) = daemon::open_session(daemon::connect_or_start_daemon()?, &Request::Ls)?;
+    let (session, reply) = daemon::open_session(daemon::connect_to_daemon()?, &Request::Ls)?;
     daemon::close_session(session);
     let Reply::Ls(sandboxes) = reply else {
         bail!("unexpected reply from the daemon");
