@@ -10,9 +10,9 @@ use crate::paths;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Sandbox {
+    /// Also its container's id: the container runs with `--name <id>`.
     pub id: String,
     pub agent: String,
-    pub container_id: String,
 }
 
 pub fn list() -> Result<Vec<Sandbox>> {

@@ -27,7 +27,6 @@ pub(super) fn setup_sandbox(egress: &Egress, request: &SessionRequest) -> Result
         registry::add(Sandbox {
             id: request.id.clone(),
             agent: request.agent.clone(),
-            container_id: request.id.clone(),
         })?;
     }
     Ok(ContainerConfig {

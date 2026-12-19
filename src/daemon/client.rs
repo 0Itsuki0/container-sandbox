@@ -1,6 +1,7 @@
 //! The CLI side: connect to the daemon and open a session for one sandbox.
 
 use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -12,10 +13,10 @@ use anyhow::{Context, Result, anyhow};
 use super::{ContainerConfig, Reply, SessionRequest};
 use crate::paths;
 
-/// A sandbox the daemon is running. Dropping it tells the daemon to tear the sandbox down.
+/// A sandbox the daemon is running, until `close_session`.
 pub struct Session {
     pub container: ContainerConfig,
-    _connection: UnixStream,
+    connection: UnixStream,
 }
 
 /// Ask the daemon, over `connection`, to set up sandbox `id` running `agent`.
@@ -37,10 +38,16 @@ pub fn open_session(
     match serde_json::from_str(&line).context("no reply from the daemon")? {
         Reply::Ready(container) => Ok(Session {
             container,
-            _connection: connection,
+            connection,
         }),
         Reply::Error(error) => Err(anyhow!(error)),
     }
+}
+
+/// End the session: the daemon tears the sandbox down.
+/// If the CLI is killed instead, the OS closes the connection, with the same effect.
+pub fn close_session(session: Session) {
+    let _ = session.connection.shutdown(Shutdown::Both);
 }
 
 /// Connect to the running daemon, or start one and connect.

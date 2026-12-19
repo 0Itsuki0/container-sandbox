@@ -19,10 +19,8 @@ fn main() -> Result<()> {
     // Some: API key mode. None: OAuth (`/login` in the container, kept in Keychain).
     let api_key: Option<&str> = None;
 
-    // Kept until the container exits: dropping it tells the daemon to tear the sandbox down.
-    let open = || daemon::open_session(daemon::connect_or_start_daemon()?, SANDBOX_ID, agent, api_key);
-    // Once more if it fails: a daemon exiting after its last session can drop this connection.
-    let session = open().or_else(|_| open())?;
+    let connection = daemon::connect_or_start_daemon()?;
+    let session = daemon::open_session(connection, SANDBOX_ID, agent, api_key)?;
     let container = &session.container;
     let proxy = format!("http://{}:{PROXY_PORT}", container.gateway);
     let open_url = format!("http://{}:{OPEN_URL_PORT}", container.gateway);
@@ -46,8 +44,8 @@ fn main() -> Result<()> {
         .stderr(std::process::Stdio::inherit())
         .status()
         .context("failed to run `container`");
-    // `process::exit` skips destructors: end the session first.
-    drop(session);
+    // Before `process::exit`, which skips destructors.
+    daemon::close_session(session);
     let status = status?;
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
