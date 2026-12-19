@@ -4,77 +4,208 @@ A sandbox for AI-agents build on top of Apple Container.
 
 An analog of docker sandbox.
 
-## Egress Interception Design
+## Daemon
 
-A minimal Rust proxy (`src/egress/`). Each service the agent uses implements one trait; the proxy core only routes connections and calls it.
+### Overview
+
+- one daemon per machine, like sbx (`sbx daemon start`); holds everything below
+    - unlike sbx: exits when the last session ends
+    - same binary: `container-sandbox daemon`
+    - started by the CLI on demand, own process group (Ctrl-C in the terminal doesn't reach it)
+    - one at a time: holds `daemon.lock`
+    - CLI ↔ daemon: Unix socket `daemon.sock`
+    - owns: proxy, open-url, sandbox networks, registry, Keychain writes
+- one `--internal` network per sandbox: `container-sandbox-<id>`
+- files: `~/Library/Application Support/container-sandbox/`
+    - `daemon.sock`, `daemon.lock`, `daemon.log`
+    - `sandboxes.json`: running sandboxes `{id, agent, container_id}`
+    - `mount/`: mounted into every container at `/mnt/container-sandbox` (`ca.pem`, `bin/xdg-open`)
+
+### Lifecycle
+
+- start: on demand, when a CLI finds no daemon
+    - `main`: `connect_or_start_daemon()`, then `open_session(connection, …)`
+    - nothing answers on `daemon.sock` → spawns `container-sandbox daemon` (own process group), retries for 5s
+- the daemon process holds `daemon.lock`, not the CLI that started it
+    - CLI 1 starts it, CLI 2 joins, CLI 1 exits → only CLI 1's sandbox is torn down; daemon and lock stay
+    - a second daemon finds the lock held and exits immediately
+- stop: when the last session ends
+    - counts open sessions; at zero: removes `daemon.sock`, exits; the OS releases the lock
+    - race: a CLI connecting at that moment loses its connection → `main` retries once, which starts a new daemon
+- crash / kill
+    - running sandboxes break: their CA and routes are gone; relaunch them
+    - next start: registry leftovers are torn down (container stopped, network deleted, entry removed)
+- update: a rebuilt binary doesn't replace a running daemon; it's replaced when its last session ends
+- code
+    - `daemon/mod.rs`: the daemon process (`run`, sessions, mount dir, request / reply types)
+    - `daemon/client.rs`: the CLI side (`connect_or_start_daemon`, `open_session`, `Session`)
+    - `daemon/sandbox.rs`: one sandbox's setup / teardown (network, proxy route, registry)
+    - `daemon/open_url.rs`: open-url and login callback forwarding
+
+### Launch flow
+
+1. CLI connects to `daemon.sock`; if nothing answers, starts the daemon and retries (5s)
+2. CLI sends `{id, agent, api_key}`
+3. daemon:
+    - `agent::get(agent, api_key)` → provider (holds its own credential)
+    - `container network create --internal container-sandbox-<id>`
+    - reads subnet + gateway from `container network ls --format json`
+    - registers the sandbox with the proxy (subnet → auths); auths without a credential get Keychain's
+    - writes the registry
+    - replies `{network, gateway, image, startup_script}`
+4. CLI runs `container run -it --rm --name <id> --network <network> --cap-drop NET_RAW -v mount:/mnt/container-sandbox`
+    - env: `HTTPS_PROXY` / `HTTP_PROXY` (both cases) = `http://<gateway>:3128`
+    - env: `NODE_EXTRA_CA_CERTS`, `BROWSER`, `CONTAINER_SANDBOX_OPEN_URL`
+    - entrypoint `sh -c`: `PATH=/mnt/container-sandbox/bin:$PATH`, then the provider's startup script
+5. CLI keeps the socket connection open until the container exits
+6. connection closes (exit or CLI killed) → daemon tears down:
+    - removes the proxy route
+    - `container stop <id>`
+    - `container network delete`
+    - registry entry
+7. daemon start: registry leftovers from a dead daemon are torn down the same way
+    - reason: their containers trust a CA that no longer exists
+
+### Network
+
+- `--internal`: container reaches only the Mac
+    - no internet, no DNS → all traffic must go through the proxy (enforced, not advisory)
+- proxy: `0.0.0.0:3128`, open-url: `0.0.0.0:3129`, both only accept registered sandbox subnets
+    - reason for `0.0.0.0`: the gateway IP only exists while a container is attached
+- sandbox ↔ sandbox
+    - different networks: blocked (tested)
+    - same network: reachable (tested)
+- `--cap-drop NET_RAW`
+    - can't change its address anyway (no `NET_ADMIN`, tested)
+    - raw sockets could still send single packets with a fake source; dropping removes that
+    - cost: `ping`, which can't reach anything on an internal network anyway
+
+### Tested
+
+| | result |
+|---|---|
+| `network create --internal` without `--subnet` | free subnet picked (`192.168.128.0/24`) |
+| gateway IP before a container attaches | doesn't exist |
+| internal → host gateway | reachable |
+| internal → internet / DNS | blocked |
+| internal → another network's gateway / container | blocked |
+| internal → same network's container | reachable |
+| internal → Mac's LAN IP | **reachable** |
+| `sudo ip addr add` / `del` in the container | refused |
+| full flow (daemon, network, proxy, key mode, open-url rejects `file://`, teardown) | works |
+
+- attention: the container reaches any Mac service bound to `0.0.0.0` via the LAN IP. Bind those to `127.0.0.1`.
+- macOS Local Network privacy: the daemon talks over the container bridge (a local network), so macOS may ask once to allow it. Not seen in tests.
+    - sbx never asks: its daemon only listens on `127.0.0.1`; sandboxes reach it through its own VM networking (Unix sockets / vsock), not a bridge
+
+### Egress (`src/egress/`)
+
+#### Traits
 
 ```rust
+/// A service whose credential the proxy injects. Holds its own credential in memory.
 trait ServiceAuth {
-    /// Whether to terminate TLS for `host`. Decided at CONNECT, before any request is visible.
-    fn intercepts(&self, host: &str) -> bool;
-
-    /// Rewrite an outbound request: placeholder → real. The URI is absolute (`https://host/path`).
-    async fn on_request(&self, req: Request<Body>, cred: Option<&RealCredential>) -> Result<Request<Body>>;
-
-    /// Rewrite a response: real → placeholder. Returns the credential a login or refresh issued.
-    async fn on_response(&self, uri: &Uri, res: Response<Body>, cred: Option<&RealCredential>)
-        -> Result<(Response<Body>, Option<RealCredential>)>;
-
-    /// The placeholder credentials file to pre-write in the container: path under home, content.
-    fn credential_file(&self, cred: &RealCredential) -> Option<(&'static str, String)>;
+    fn service(&self) -> &'static str;          // e.g. "anthropic"; Keychain key
+    fn intercepts(&self, host: &str) -> bool;   // decided at CONNECT
+    fn credential(&self) -> Option<RealCredential>;
+    fn set_credential(&self, cred: RealCredential);
+    async fn on_request(&self, req: Request<Body>) -> Result<Request<Body>>;          // placeholder → real
+    async fn on_response(&self, uri: &Uri, res: Response<Body>)
+        -> Result<(Response<Body>, Option<RealCredential>)>;                          // real → placeholder
 }
 
-/// The real secret, held on the host. The container only ever sees placeholders.
+/// An agent is its own service's auth, plus how it starts in the container.
+trait AgentProvider: ServiceAuth {
+    fn image(&self) -> &'static str;
+    fn startup_script(&self) -> String;         // placeholder for its credential, then exec the agent
+}
+
 enum RealCredential {
     ApiKey(Secret),
     OAuth { access_token: Secret, refresh_token: Secret, expires_at: SystemTime, scopes: Vec<String> },
 }
-
-struct Claude; // impl ServiceAuth
 ```
 
-Why the hooks are async and take/return the request and response: bodies stream (Claude's responses are SSE), so a hook reads a body only where it must (the token endpoint) and passes every other one through unbuffered. `on_response` gets `cred` because a refresh response may omit `refresh_token` / `scope`, and the previous ones stay valid. `scopes` is kept for the pre-written credentials file.
+- `async` here for reading; in code: boxed futures, so both traits work as `&dyn`
+- `agent::get(agent, api_key)`: a new provider per launch (each holds its own credential)
+- `Claude` implements both; a service like GitHub would implement only `ServiceAuth`
+- why a trait, not a config table: provider differences stay in their own code
+- why `intercepts`: once passed through, the proxy never sees a request
 
-Usage:
+#### Proxy
 
-```rust
-let egress = Agent::Claude.start_egress(bind, sandbox_id)?; // agent and sandbox id are inputs
-egress.addr();             // point the container's HTTPS_PROXY here
-egress.ca_cert_pem();      // the container must trust this CA
-egress.credential_file();  // pre-write this when a credential already exists
-drop(egress);              // stops the proxy
-```
+- per connection: source IP → sandbox (by subnet) → its auths
+    - unknown source: dropped
+- CONNECT `host:443` + an auth `intercepts(host)` → terminate TLS, run that auth's hooks
+- other CONNECT → tunnel untouched
+- plain `http://` → forwarded untouched (credentials only travel over TLS)
+- one CA per daemon run, private key never leaves memory
+- TLS: `aws-lc-rs` (rustls deprecates `ring`: no post-quantum key exchange)
+    - cost: ~1.5 MB, C compiler at build time
+- streaming bodies pass through; a hook reads a body only where it must (token endpoint)
 
-- Runs in-process, on its own thread, for the lifetime of the container: no daemon, and the CA's private key never leaves memory.
-- New CA per run.
-- `RealCredential` is stored in the macOS Keychain: service `container-sandbox`, account = sandbox id (`sbx --name`-like name if given, otherwise a uuid). One entry per sandbox, so sandboxes never share a refresh token.
+#### Credentials
 
-Connection flow:
-1. Container sends `CONNECT host:port`.
-2. Port 443 and `intercepts(host)` is true → terminate TLS, call `on_request` / `on_response`.
-3. Otherwise → pass the encrypted bytes through untouched. All hosts are allowed.
-4. Any other proxy request (plain `http://`) → forwarded untouched. No hooks: credentials only travel over TLS.
-
-TLS uses `aws-lc-rs` (rustls' default): rustls deprecates `ring` because it has no post-quantum key exchange. Costs ~1.5 MB of binary size and a C compiler at build time.
-
-Why `intercepts` is needed: once a connection is passed through, the proxy never sees a request, so the decision cannot be left to `on_request`. Intercepting every host instead would decrypt all traffic and break clients that pin certificates.
-
-Why a trait and not a config table: each provider's differences (hosts, headers, body format, field names, placeholders) stay in its own code instead of growing a shared config schema. Which method a service uses (API key or OAuth) is a `match` on `RealCredential` inside the impl.
+- held in memory by each auth
+- Keychain only between launches
+    - service `container-sandbox`, account `<sandbox id>/<service>`
+    - read once when a sandbox is added (if the auth has no credential)
+    - written when a login or refresh issues new tokens
+- one entry per sandbox + service: sandboxes never share a refresh token
+- `api_key: Some` → key mode, key in memory only, never in Keychain
+- `api_key: None` → OAuth; none stored yet → `/login` in the container, captured by the proxy
 
 `Claude`:
 
-| Hook | Host / path | Credential | Action |
+| hook | host / path | credential | action |
 |---|---|---|---|
 | `intercepts` | `api.anthropic.com`, `mcp-proxy.anthropic.com`, `platform.claude.com` | — | true |
-| `on_request` | `api.anthropic.com`, `mcp-proxy.anthropic.com` | `ApiKey` | set `x-api-key` |
-| `on_request` | `api.anthropic.com`, `mcp-proxy.anthropic.com` | `OAuth` | `Authorization: Bearer` placeholder → real access token |
-| `on_request` | `platform.claude.com/v1/oauth/token` (refresh) | `OAuth` | body: placeholder refresh token → real |
-| `on_request` | `platform.claude.com/v1/oauth/token` (login) | none | pass as is (code + PKCE verifier, nothing to swap) |
-| `on_request` | `platform.claude.com/v1/oauth/token` | any | `accept-encoding: identity`, so the response is readable |
-| `on_response` | `platform.claude.com/v1/oauth/token` | — | tokens → `sk-ant-oat01-proxy-managed` / `sk-ant-ort01-proxy-managed`, keep `expires_in`; return `RealCredential::OAuth` (saved to Keychain before the response reaches Claude) |
-| `credential_file` | — | `OAuth` | `.claude/.credentials.json`: placeholders, real `expiresAt` (ms), `scopes` |
+| `on_request` | API hosts | `ApiKey` | set `x-api-key` |
+| `on_request` | API hosts | `OAuth` | `Authorization: Bearer` placeholder → real |
+| `on_request` | `platform.claude.com/v1/oauth/token` | any | `accept-encoding: identity` |
+| `on_request` | token endpoint (refresh) | `OAuth` | body: placeholder refresh token → real (string replace: JSON or form) |
+| `on_response` | token endpoint | — | tokens → placeholders, keep `expires_in`; saved to Keychain before Claude sees it |
+| `startup_script` | — | `ApiKey` | `~/.claude/settings.json`: `"apiKeyHelper": "echo proxy-managed"` |
+| `startup_script` | — | `OAuth` | `~/.claude/.credentials.json`: placeholders, real `expiresAt` (ms), `scopes` |
+| `startup_script` | — | none | nothing → `/login` |
 
-The refresh-token swap is a string replace on the body, so it works whether the body is JSON or form-encoded.
+- placeholders: `sk-ant-oat01-proxy-managed`, `sk-ant-ort01-proxy-managed`
+- written by the startup script, not mounted: a mounted file can't be replaced by rename (`Device or resource busy`)
+
+### Open URL (`src/daemon/open_url.rs`)
+
+- rules from sbx's `open-url@1` spec
+- container side
+    - `xdg-open` on `PATH` + `BROWSER` → same helper (`mount/bin/xdg-open`)
+    - exactly one URL argument
+    - POSTs to `http://<gateway>:3129` (bypasses the proxy), exit 0 only if accepted
+    - fails → prints the URL, exit 1
+- daemon side
+    - only registered sandbox subnets
+    - only absolute `http` / `https` with a host
+    - rejects: other schemes, file paths, credentials in the URL, whitespace, control characters, backslashes
+    - fixed opener: `/usr/bin/open <url>`, one argument, can't be an option (starts with `http`)
+    - bounded: 8 KiB, 5s, one request at a time, at most one launch per second
+    - URLs never logged (can hold login codes)
+    - reason for the restriction: `open` also runs apps and files → a container could get a script executed on the Mac
+- login callback: `redirect_uri=http://localhost:<port>/…` (or `127.0.0.1`) is forwarded into the sandbox
+    - reason: the browser on the Mac redirects to the Mac's localhost; the agent's callback server is in the container
+    - the agent listens on the container's loopback only (Claude: `127.0.0.1:<port>`) → not reachable by container IP
+    - daemon listens on the Mac's `127.0.0.1:<port>` before opening the browser
+    - each connection: `container exec -i <id> bash` + `/dev/tcp/127.0.0.1/<port>` into the container's loopback
+        - `exec 4<&0` first: bash gives a background command `/dev/null` as stdin
+    - forwarded for 5 min (login window), then closed
+    - needs `bash` in the image
+    - sbx doesn't do this (its spec: callbacks not forwarded); no paste-code needed here
+    - tested: Mac `127.0.0.1:8765` → server on the container's loopback, through the daemon
+
+### Open questions
+
+- agents talking to each other
+    - daemon-relayed messages (MCP server: `send_message` / `read_messages`): controlled, logged, networks stay isolated
+    - or: cooperating sandboxes share one network (direct, any protocol, exposes every service; attribution by container IP)
+- containers without `curl` can't use the open-url helper
+- containers without `bash` can't receive login callbacks
 
 ## Decisions
 
