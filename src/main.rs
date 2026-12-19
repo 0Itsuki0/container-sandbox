@@ -1,54 +1,26 @@
 mod cli;
 
-use anyhow::{Context, Result, ensure};
+use std::io::Write;
+use std::process::{Command as Process, Stdio};
+
+use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use cli::Cli;
-use container_sandbox::daemon::{self, CONTAINER_MOUNT_DIR, OPEN_URL_PORT, PROXY_PORT};
-use container_sandbox::paths;
+use command::Command;
+use container_sandbox::daemon::{self, Reply, Request};
 
-const SANDBOX_ID: &str = "default";
+mod command;
 
 // Maybe forwarding all additional arguments directly to container, such as app storage and etc.
 fn main() -> Result<()> {
     // let _cli = Cli::parse();
-    if std::env::args().nth(1).as_deref() == Some("daemon") {
-        return daemon::run();
-    }
-
-    let agent = "claude";
-    // Some: API key mode. None: OAuth (`/login` in the container, kept in Keychain).
-    let api_key: Option<&str> = None;
-
-    let connection = daemon::connect_or_start_daemon()?;
-    let session = daemon::open_session(connection, SANDBOX_ID, agent, api_key)?;
-    let container = &session.container;
-    let proxy = format!("http://{}:{PROXY_PORT}", container.gateway);
-    let open_url = format!("http://{}:{OPEN_URL_PORT}", container.gateway);
-    let mount = format!("{}:{CONTAINER_MOUNT_DIR}", paths::mount_dir()?.display());
-    // `xdg-open` on PATH; also set as BROWSER below.
-    let script = format!("export PATH={CONTAINER_MOUNT_DIR}/bin:$PATH\n{}", container.startup_script);
-
-    let status = std::process::Command::new("container")
-        .args(["run", "-it", "--rm", "--name", SANDBOX_ID])
-        .args(["--network", &container.network, "--cap-drop", "NET_RAW", "-v", &mount])
-        .args(["-e", &format!("HTTPS_PROXY={proxy}")])
-        .args(["-e", &format!("HTTP_PROXY={proxy}")])
-        .args(["-e", &format!("https_proxy={proxy}")])
-        .args(["-e", &format!("http_proxy={proxy}")])
-        .args(["-e", &format!("NODE_EXTRA_CA_CERTS={CONTAINER_MOUNT_DIR}/ca.pem")])
-        .args(["-e", &format!("BROWSER={CONTAINER_MOUNT_DIR}/bin/xdg-open")])
-        .args(["-e", &format!("CONTAINER_SANDBOX_OPEN_URL={open_url}")])
-        .args(["--entrypoint", "sh", &container.image, "-c", &script])
-        .stdin(std::process::Stdio::inherit())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .status()
-        .context("failed to run `container`");
-    // Before `process::exit`, which skips destructors.
-    daemon::close_session(session);
-    let status = status?;
-    if !status.success() {
-        std::process::exit(status.code().unwrap_or(1));
+    match command::Cli::parse().command {
+        Command::Daemon => daemon::run()?,
+        Command::Run { agent, name, detach, ro } => run(agent, name, detach, ro)?,
+        Command::Stop { id } => request(Request::Stop { id })?,
+        Command::Rm { id } => request(Request::Rm { id })?,
+        Command::Prune => request(Request::Prune)?,
+        Command::Ls => ls()?,
     }
     // ensure!(
     //     cli.from.agent != cli.to.agent,
@@ -75,5 +47,92 @@ fn main() -> Result<()> {
     //     to.agent(),
     //     destination_session
     // );
+    Ok(())
+}
+
+/// Like running the agent on the host: the shell's `ANTHROPIC_API_KEY` is offered, Claude asks to use it.
+/// The current directory is the sandbox's workspace, mounted at the same path.
+fn run(agent: String, name: Option<String>, detach: Option<String>, read_only: bool) -> Result<()> {
+    let api_key = std::env::var("ANTHROPIC_API_KEY").ok();
+    let request = Request::Run {
+        name,
+        agent,
+        api_key,
+        detach: detach.clone(),
+        workspace: std::env::current_dir()?.canonicalize()?,
+        read_only,
+    };
+    let (session, reply) = daemon::open_session(daemon::connect_or_start_daemon()?, &request)?;
+    let Reply::Run { id, running } = reply else {
+        bail!("unexpected reply from the daemon");
+    };
+
+    if detach.is_some() {
+        let started = container(&["start", &id]);
+        daemon::close_session(session);
+        started?;
+        println!("{id}: running detached");
+        return Ok(());
+    }
+    // `container` can't attach to a running container: stop it, then resume attached.
+    if running {
+        print!("{id} is running a detached task. Stop it and resume attached? [y/N] ");
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !answer.trim().eq_ignore_ascii_case("y") {
+            daemon::close_session(session);
+            return Ok(());
+        }
+        container(&["stop", &id])?;
+    }
+    let status = Process::new("container")
+        .args(["start", "-a", "-i", &id])
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .context("failed to run `container`");
+    // Before `process::exit`, which skips destructors.
+    daemon::close_session(session);
+    let status = status?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
+fn request(request: Request) -> Result<()> {
+    let (session, _) = daemon::open_session(daemon::connect_or_start_daemon()?, &request)?;
+    daemon::close_session(session);
+    Ok(())
+}
+
+fn ls() -> Result<()> {
+    let (session, reply) = daemon::open_session(daemon::connect_or_start_daemon()?, &Request::Ls)?;
+    daemon::close_session(session);
+    let Reply::Ls(sandboxes) = reply else {
+        bail!("unexpected reply from the daemon");
+    };
+    println!("{:<38} {:<8} {:<9} {:<34} WORKSPACE", "SANDBOX", "AGENT", "STATUS", "CREATED");
+    for sandbox in sandboxes {
+        let mode = if sandbox.read_only { " (ro)" } else { "" };
+        println!(
+            "{:<38} {:<8} {:<9} {:<34} {}{mode}",
+            sandbox.id, sandbox.agent, sandbox.state, sandbox.created, sandbox.workspace
+        );
+    }
+    Ok(())
+}
+
+/// Run `container args…`, failing on a non-zero exit.
+fn container(args: &[&str]) -> Result<()> {
+    let output = Process::new("container").args(args).stdin(Stdio::null()).output()?;
+    ensure!(
+        output.status.success(),
+        "`container {}` failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
     Ok(())
 }

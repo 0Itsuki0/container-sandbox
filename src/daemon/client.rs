@@ -1,4 +1,4 @@
-//! The CLI side: connect to the daemon and open a session for one sandbox.
+//! The CLI side: connect to the daemon, one session per command.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
@@ -10,42 +10,26 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 
-use super::{ContainerConfig, Reply, SessionRequest};
+use super::{Reply, Request};
 use crate::paths;
 
-/// A sandbox the daemon is running, until `close_session`.
+/// One CLI command's connection to the daemon, until `close_session`.
 pub struct Session {
-    pub container: ContainerConfig,
     connection: UnixStream,
 }
 
-/// Ask the daemon, over `connection`, to set up sandbox `id` running `agent`.
-pub fn open_session(
-    mut connection: UnixStream,
-    id: &str,
-    agent: &str,
-    api_key: Option<&str>,
-) -> Result<Session> {
-    let request = SessionRequest {
-        id: id.to_owned(),
-        agent: agent.to_owned(),
-        api_key: api_key.map(String::from),
-    };
-    writeln!(connection, "{}", serde_json::to_string(&request)?)?;
-
+/// Send `request` over `connection`; returns the session and the daemon's reply.
+pub fn open_session(mut connection: UnixStream, request: &Request) -> Result<(Session, Reply)> {
+    writeln!(connection, "{}", serde_json::to_string(request)?)?;
     let mut line = String::new();
     BufReader::new(&connection).read_line(&mut line)?;
     match serde_json::from_str(&line).context("no reply from the daemon")? {
-        Reply::Ready(container) => Ok(Session {
-            container,
-            connection,
-        }),
         Reply::Error(error) => Err(anyhow!(error)),
+        reply => Ok((Session { connection }, reply)),
     }
 }
 
-/// End the session: the daemon tears the sandbox down.
-/// If the CLI is killed instead, the OS closes the connection, with the same effect.
+/// End the session. If the CLI is killed instead, the OS closes the connection.
 pub fn close_session(session: Session) {
     let _ = session.connection.shutdown(Shutdown::Both);
 }

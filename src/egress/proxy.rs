@@ -77,7 +77,7 @@ struct SandboxRoute {
 impl SandboxRoute {
     /// Keychain account for `auth`'s credential in this sandbox.
     fn account(&self, auth: &dyn ServiceAuth) -> String {
-        format!("{}/{}", self.sandbox_id, auth.service())
+        keychain::account(&self.sandbox_id, auth.service())
     }
 }
 
@@ -146,6 +146,11 @@ impl Egress {
     pub fn remove(&self, sandbox_id: &str) {
         let mut routes = self.state.routes.write().unwrap();
         routes.retain(|route| route.sandbox_id != sandbox_id);
+    }
+
+    /// Delete `auth`'s credential kept for `sandbox_id`.
+    pub fn delete_credential(sandbox_id: &str, auth: &dyn ServiceAuth) -> Result<()> {
+        keychain::delete(&keychain::account(sandbox_id, auth.service()))
     }
 
     /// The sandbox whose subnet `ip` is in.

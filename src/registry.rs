@@ -1,4 +1,4 @@
-//! Running sandboxes, in `~/Library/Application Support/container-sandbox/sandboxes.json`.
+//! Every sandbox, running or stopped, in `~/Library/Application Support/container-sandbox/sandboxes.json`.
 //! Written by the daemon only.
 
 use std::path::Path;
@@ -13,6 +13,14 @@ pub struct Sandbox {
     /// Also its container's id: the container runs with `--name <id>`.
     pub id: String,
     pub agent: String,
+    pub image: String,
+    /// RFC 3339.
+    pub created: String,
+    /// The last detached run's session, resumed by the next attached run.
+    pub session_id: Option<String>,
+    /// The host directory mounted at the same path in the container.
+    pub workspace: String,
+    pub read_only: bool,
 }
 
 pub fn list() -> Result<Vec<Sandbox>> {

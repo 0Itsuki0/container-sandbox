@@ -25,12 +25,13 @@ pub fn daemon_log() -> Result<PathBuf> {
     Ok(app_dir()?.join("daemon.log"))
 }
 
-/// Mounted into every container: the CA and the `xdg-open` helper.
-pub fn mount_dir() -> Result<PathBuf> {
-    Ok(app_dir()?.join("mount"))
+/// Mounted into sandbox `id`'s container: the CA, the `xdg-open` helper, `start.sh`.
+/// One per sandbox, so a sandbox can't read another's `start.sh` (its task).
+pub fn sandbox_dir(id: &str) -> Result<PathBuf> {
+    Ok(app_dir()?.join("sandboxes").join(id))
 }
 
-/// The running sandboxes.
+/// Every sandbox.
 pub fn registry_file() -> Result<PathBuf> {
     Ok(app_dir()?.join("sandboxes.json"))
 }
