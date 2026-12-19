@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fs::Permissions;
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -12,11 +12,12 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 
-use super::{CONTAINER_MOUNT_DIR, OPEN_URL_PORT, PROXY_PORT, SandboxStatus};
-use crate::agent::{self, StartMode};
+use super::{CONTAINER_MOUNT_DIR, CONTAINER_SETTINGS_DIR, OPEN_URL_PORT, PROXY_PORT, SandboxStatus, mirror};
+use crate::agent::{self, Mount, StartMode};
 use crate::egress::{Egress, Subnet};
 use crate::paths;
 use crate::registry::{self, Sandbox};
+use crate::shell::quote;
 
 /// Asks the host to open one http(s) URL. Installed as `xdg-open` and set as `BROWSER`.
 const OPEN_URL_HELPER: &str = r#"#!/bin/sh
@@ -27,31 +28,46 @@ exit 1
 "#;
 
 /// The host directory mounted into a sandbox, at the same path; its parents are empty placeholders.
+/// With the host's global settings shared alongside it.
 pub(super) struct Workspace {
     pub(super) path: PathBuf,
     pub(super) read_only: bool,
+    pub(super) setting_mounts: Vec<Mount>,
 }
 
 pub(super) struct Sandboxes {
     egress: Arc<Egress>,
     /// One operation at a time: they read and write the registry and `container` state.
     operation: Mutex<()>,
+    /// Each sandbox's read-only settings, from its latest `run`: they follow that CLI's environment.
+    /// In memory only; mirrored until the next `run` replaces them.
+    read_only_settings: Mutex<HashMap<String, Vec<Mount>>>,
 }
 
 impl Sandboxes {
-    /// Drop registry entries `container` no longer has, give every sandbox its proxy route
-    /// and this daemon's CA.
+    /// Drop registry entries `container` no longer has, give every sandbox this daemon's CA.
+    /// No proxy routes and no Keychain reads here: a sandbox gets its route when it's run.
     pub(super) fn load(egress: Arc<Egress>) -> Result<Self> {
         let sandboxes = Self {
             egress,
             operation: Mutex::new(()),
+            read_only_settings: Mutex::default(),
         };
         sandboxes.reconcile()?;
         for sandbox in registry::list()? {
-            sandboxes.route(&sandbox.id, &sandbox.agent, None)?;
-            write_shared_files(&sandbox.id, sandboxes.egress.ca_cert_pem())?;
+            write_ca_and_helper(&sandbox.id, sandboxes.egress.ca_cert_pem())?;
         }
         Ok(sandboxes)
+    }
+
+    /// Bring every sandbox's mirror up to date with the read-only settings of its latest `run`.
+    pub(super) fn sync_settings(&self) {
+        let settings = self.read_only_settings.lock().unwrap().clone();
+        for (id, mounts) in settings {
+            if let Err(error) = sync_settings(&id, &mounts) {
+                eprintln!("settings sync for {id} failed: {error:#}");
+            }
+        }
     }
 
     /// Create sandbox `name` (or a new uuid) if missing, and write its `start.sh` for this run.
@@ -91,7 +107,7 @@ impl Sandboxes {
             None => self.create(&id, agent, workspace)?,
         };
         // A fresh provider each run: this run's API key, or the OAuth one from Keychain.
-        let provider = self.route(&id, agent, api_key)?;
+        let provider = self.add_route(&id, agent, api_key)?;
         let running = container_states()?.get(&id).is_some_and(|state| state == "running");
 
         let session_id;
@@ -100,7 +116,7 @@ impl Sandboxes {
                 ensure!(!running, "sandbox {id} is running");
                 session_id = uuid::Uuid::new_v4().to_string();
                 sandbox.session_id = Some(session_id.clone());
-                registry::add(sandbox)?;
+                registry::add(sandbox.clone())?;
                 StartMode::Headless {
                     prompt,
                     session_id: &session_id,
@@ -111,8 +127,18 @@ impl Sandboxes {
                 None => StartMode::Interactive,
             },
         };
+        // This run's read-only settings replace the last run's: mirror them now, keep them synced.
+        let read_only: Vec<Mount> =
+            workspace.setting_mounts.iter().filter(|mount| mount.read_only).cloned().collect();
+        let previous = self.read_only_settings.lock().unwrap().insert(id.clone(), read_only.clone());
+        if previous.is_some_and(|previous| previous != read_only) {
+            // Entries the last run had and this one doesn't must not linger.
+            let _ = std::fs::remove_dir_all(paths::settings_mirror_dir(&id)?);
+        }
+        sync_settings(&id, &read_only)?;
         let script = format!(
-            "export PATH={CONTAINER_MOUNT_DIR}/bin:$PATH\n{}",
+            "export PATH={CONTAINER_MOUNT_DIR}/bin:$PATH\n{}{}",
+            setting_links(&read_only),
             provider.startup_script(&mode)
         );
         std::fs::write(paths::sandbox_dir(&id)?.join("start.sh"), script)?;
@@ -134,7 +160,7 @@ impl Sandboxes {
         let sandbox = self.find(id)?.ok_or_else(|| anyhow!("no sandbox {id}"))?;
         let _ = run_container(&["stop", id]);
         run_container(&["rm", id])?;
-        self.forget(&sandbox)
+        self.remove_all_but_container(&sandbox)
     }
 
     pub(super) fn prune(&self) -> Result<()> {
@@ -184,15 +210,14 @@ impl Sandboxes {
 
     /// Network, files, container, registry entry. Undone if any step fails.
     fn create(&self, id: &str, agent: &str, workspace: &Workspace) -> Result<Sandbox> {
-        let image = agent::get(agent, None)
-            .with_context(|| format!("unsupported agent: {agent}"))?
-            .image();
+        let provider =
+            agent::get(agent, None).with_context(|| format!("unsupported agent: {agent}"))?;
+        let image = provider.image();
         let network = network_name(id);
         run_container(&["network", "create", "--internal", &network])?;
         let created = (|| {
             let (_, gateway) = network_subnet_and_gateway(&network)?;
-            write_shared_files(id, self.egress.ca_cert_pem())?;
-            create_container(id, &network, gateway, image, workspace)?;
+            write_ca_and_helper(id, self.egress.ca_cert_pem())?;
             let sandbox = Sandbox {
                 id: id.to_owned(),
                 agent: agent.to_owned(),
@@ -202,6 +227,8 @@ impl Sandboxes {
                 workspace: workspace.path.display().to_string(),
                 read_only: workspace.read_only,
             };
+            std::fs::create_dir_all(paths::settings_mirror_dir(id)?)?;
+            create_container(id, &network, gateway, image, workspace)?;
             registry::add(sandbox.clone())?;
             Ok(sandbox)
         })();
@@ -209,12 +236,13 @@ impl Sandboxes {
             let _ = run_container(&["rm", id]);
             let _ = run_container(&["network", "delete", &network]);
             let _ = std::fs::remove_dir_all(paths::sandbox_dir(id)?);
+            let _ = std::fs::remove_dir_all(paths::settings_mirror_dir(id)?);
         }
         created
     }
 
     /// Give `id` a proxy route with a new provider holding `api_key`, or Keychain's OAuth.
-    fn route(
+    fn add_route(
         &self,
         id: &str,
         agent: &str,
@@ -233,14 +261,14 @@ impl Sandboxes {
         let states = container_states()?;
         for sandbox in registry::list()? {
             if !states.contains_key(&sandbox.id) {
-                self.forget(&sandbox)?;
+                self.remove_all_but_container(&sandbox)?;
             }
         }
         Ok(())
     }
 
     /// Everything of `sandbox` but its container.
-    fn forget(&self, sandbox: &Sandbox) -> Result<()> {
+    fn remove_all_but_container(&self, sandbox: &Sandbox) -> Result<()> {
         self.egress.remove(&sandbox.id);
         // Refused while a container refers to it: the container goes first.
         let _ = run_container(&["network", "delete", &network_name(&sandbox.id)]);
@@ -248,12 +276,14 @@ impl Sandboxes {
             Egress::delete_credential(&sandbox.id, provider.as_ref())?;
         }
         let _ = std::fs::remove_dir_all(paths::sandbox_dir(&sandbox.id)?);
+        let _ = std::fs::remove_dir_all(paths::settings_mirror_dir(&sandbox.id)?);
+        self.read_only_settings.lock().unwrap().remove(&sandbox.id);
         registry::remove(&sandbox.id)
     }
 }
 
 /// The CA and the open-url helper in the sandbox's mounted dir.
-fn write_shared_files(id: &str, ca_pem: &str) -> Result<()> {
+fn write_ca_and_helper(id: &str, ca_pem: &str) -> Result<()> {
     let dir = paths::sandbox_dir(id)?;
     std::fs::create_dir_all(dir.join("bin"))?;
     std::fs::write(dir.join("ca.pem"), ca_pem)?;
@@ -293,12 +323,64 @@ fn create_container(
     let mut args = vec!["create", "-t", "-i", "--name", id, "--network", network];
     args.extend(["--cap-drop", "NET_RAW", "-v", &mount]);
     args.extend(["--mount", &workspace_mount, "-w", &path]);
+    // Read-only settings: one mirror folder, linked into place by `start.sh`.
+    // Read-write settings: mounted directly, created if missing.
+    let mut volumes = vec![format!(
+        "{}:{CONTAINER_SETTINGS_DIR}:ro",
+        paths::settings_mirror_dir(id)?.display()
+    )];
+    for mount in workspace.setting_mounts.iter().filter(|mount| !mount.read_only) {
+        std::fs::create_dir_all(&mount.host)?;
+        let (host, target) = (mount.host.display(), mount.container.display());
+        volumes.push(format!("{host}:{target}"));
+    }
+    for volume in &volumes {
+        // `-v` separates its fields with colons.
+        ensure!(volume.matches(':').count() <= 2, "path can't contain a colon: {volume}");
+    }
+    for volume in &volumes {
+        args.extend(["-v", volume]);
+    }
     for variable in &env {
         args.extend(["-e", variable]);
     }
     args.extend(["--entrypoint", "sh", image, &start]);
     run_container(&args)?;
     Ok(())
+}
+
+/// Mirror sandbox `id`'s read-only settings from the host.
+fn sync_settings(id: &str, read_only: &[Mount]) -> Result<()> {
+    std::fs::create_dir_all(paths::settings_mirror_dir(id)?)?;
+    for mount in read_only {
+        mirror::sync(&mount.host, &mirror_path(id, &mount.container)?)?;
+    }
+    Ok(())
+}
+
+/// Where the mirror of `container` lives on the host: the container path, under the mirror dir.
+fn mirror_path(id: &str, container: &Path) -> Result<PathBuf> {
+    let relative = container.strip_prefix("/").unwrap_or(container);
+    Ok(paths::settings_mirror_dir(id)?.join(relative))
+}
+
+/// Shell lines linking each read-only setting into place, from the mounted mirror.
+/// Links even what's missing on the host yet: it appears once the host has it.
+/// A real file or folder already at the path is left alone.
+fn setting_links(read_only: &[Mount]) -> String {
+    let mut lines = String::new();
+    for mount in read_only {
+        let link = mount.container.display().to_string();
+        let target = format!("{CONTAINER_SETTINGS_DIR}{link}");
+        let parent = mount.container.parent().unwrap_or(Path::new("/")).display().to_string();
+        lines.push_str(&format!(
+            "mkdir -p {parent} && {{ [ -L {link} ] || [ ! -e {link} ]; }} && ln -sfn {target} {link}\n",
+            parent = quote(&parent),
+            link = quote(&link),
+            target = quote(&target),
+        ));
+    }
+    lines
 }
 
 fn network_name(id: &str) -> String {

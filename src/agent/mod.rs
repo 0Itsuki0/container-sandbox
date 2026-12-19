@@ -2,7 +2,11 @@
 
 mod claude;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
 
 use crate::egress::{Claude, ServiceAuth};
 
@@ -16,6 +20,14 @@ pub enum StartMode<'a> {
     Headless { prompt: &'a str, session_id: &'a str },
 }
 
+/// A host path mounted into the agent's container.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Mount {
+    pub host: PathBuf,
+    pub container: PathBuf,
+    pub read_only: bool,
+}
+
 /// An agent is its own service's auth, plus how it starts in the container.
 pub trait AgentProvider: ServiceAuth {
     /// The image the agent's container runs.
@@ -23,6 +35,10 @@ pub trait AgentProvider: ServiceAuth {
 
     /// The container's shell script: put the agent in its credential's auth mode, then exec it in `mode`.
     fn startup_script(&self, mode: &StartMode) -> String;
+
+    /// The host's global settings to share with a sandbox whose workspace is `workspace`.
+    /// Called by the CLI: it reads the CLI's environment (e.g. `CLAUDE_CONFIG_DIR`).
+    fn setting_mounts(&self, workspace: &Path) -> Result<Vec<Mount>>;
 }
 
 /// Each agent's name, and how to make it from an optional API key.

@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
 #[command(name = "container-sandbox", version, about = "Sandboxes for AI agents on Apple container.")]
-pub(crate) struct Cli {
+pub(crate) struct Arguments {
     #[command(subcommand)]
     pub(crate) command: Command,
 }

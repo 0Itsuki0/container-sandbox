@@ -133,7 +133,8 @@ impl Egress {
         };
         for auth in &route.auths {
             if auth.credential().is_none()
-                && let Some(cred) = keychain::load(&route.account(auth.as_ref()))?
+                && let Some(cred) = keychain::load(&route.account(auth.as_ref()))
+                    .context("reading the sandbox's credential from Keychain (access denied?)")?
             {
                 auth.set_credential(cred);
             }

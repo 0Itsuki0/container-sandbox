@@ -6,8 +6,8 @@ use anyhow::{Context, Result};
 
 /// `~/Library/Application Support/container-sandbox`.
 pub fn app_dir() -> Result<PathBuf> {
-    let home = std::env::var("HOME").context("HOME is not set")?;
-    Ok(Path::new(&home).join("Library/Application Support/container-sandbox"))
+    let home = std::env::home_dir().context("could not determine the home directory")?;
+    Ok(home.join("Library/Application Support/container-sandbox"))
 }
 
 /// The daemon's Unix socket.
@@ -29,6 +29,12 @@ pub fn daemon_log() -> Result<PathBuf> {
 /// One per sandbox, so a sandbox can't read another's `start.sh` (its task).
 pub fn sandbox_dir(id: &str) -> Result<PathBuf> {
     Ok(app_dir()?.join("sandboxes").join(id))
+}
+
+/// Sandbox `id`'s mirror of the host's read-only settings; mounted read-only into its container.
+/// Outside `sandbox_dir`, so it's mounted on its own.
+pub fn settings_mirror_dir(id: &str) -> Result<PathBuf> {
+    Ok(app_dir()?.join("settings").join(id))
 }
 
 /// Every sandbox.

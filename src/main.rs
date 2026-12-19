@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use cli::Cli;
 use command::Command;
+use container_sandbox::agent;
 use container_sandbox::daemon::{self, Reply, Request};
 
 mod command;
@@ -14,12 +15,12 @@ mod command;
 // Maybe forwarding all additional arguments directly to container, such as app storage and etc.
 fn main() -> Result<()> {
     // let _cli = Cli::parse();
-    match command::Cli::parse().command {
+    match command::Arguments::parse().command {
         Command::Daemon => daemon::run()?,
         Command::Run { agent, name, detach, ro } => run(agent, name, detach, ro)?,
-        Command::Stop { id } => request(Request::Stop { id })?,
-        Command::Rm { id } => request(Request::Rm { id })?,
-        Command::Prune => request(Request::Prune)?,
+        Command::Stop { id } => send_request(Request::Stop { id })?,
+        Command::Rm { id } => send_request(Request::Rm { id })?,
+        Command::Prune => send_request(Request::Prune)?,
         Command::Ls => ls()?,
     }
     // ensure!(
@@ -54,13 +55,18 @@ fn main() -> Result<()> {
 /// The current directory is the sandbox's workspace, mounted at the same path.
 fn run(agent: String, name: Option<String>, detach: Option<String>, read_only: bool) -> Result<()> {
     let api_key = std::env::var("ANTHROPIC_API_KEY").ok();
+    let workspace = std::env::current_dir()?.canonicalize()?;
+    let provider = agent::get(&agent, None).with_context(|| format!("unsupported agent: {agent}"))?;
+    // From this shell's environment, like `api_key`.
+    let setting_mounts = provider.setting_mounts(&workspace)?;
     let request = Request::Run {
         name,
         agent,
         api_key,
         detach: detach.clone(),
-        workspace: std::env::current_dir()?.canonicalize()?,
+        workspace,
         read_only,
+        setting_mounts,
     };
     let (session, reply) = daemon::open_session(daemon::connect_or_start_daemon()?, &request)?;
     let Reply::Run { id, running } = reply else {
@@ -68,7 +74,7 @@ fn run(agent: String, name: Option<String>, detach: Option<String>, read_only: b
     };
 
     if detach.is_some() {
-        let started = container(&["start", &id]);
+        let started = run_container(&["start", &id]);
         daemon::close_session(session);
         started?;
         println!("{id}: running detached");
@@ -84,7 +90,7 @@ fn run(agent: String, name: Option<String>, detach: Option<String>, read_only: b
             daemon::close_session(session);
             return Ok(());
         }
-        container(&["stop", &id])?;
+        run_container(&["stop", &id])?;
     }
     let status = Process::new("container")
         .args(["start", "-a", "-i", &id])
@@ -102,7 +108,7 @@ fn run(agent: String, name: Option<String>, detach: Option<String>, read_only: b
     Ok(())
 }
 
-fn request(request: Request) -> Result<()> {
+fn send_request(request: Request) -> Result<()> {
     let (session, _) = daemon::open_session(daemon::connect_or_start_daemon()?, &request)?;
     daemon::close_session(session);
     Ok(())
@@ -126,7 +132,7 @@ fn ls() -> Result<()> {
 }
 
 /// Run `container args…`, failing on a non-zero exit.
-fn container(args: &[&str]) -> Result<()> {
+fn run_container(args: &[&str]) -> Result<()> {
     let output = Process::new("container").args(args).stdin(Stdio::null()).output()?;
     ensure!(
         output.status.success(),

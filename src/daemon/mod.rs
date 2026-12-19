@@ -4,6 +4,7 @@
 //! The daemon exits once no connection is open and no sandbox container runs, for `IDLE_EXIT`.
 
 mod client;
+mod mirror;
 mod open_url;
 mod sandbox;
 
@@ -19,6 +20,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::agent::Mount;
 use crate::egress::Egress;
 use crate::paths;
 use sandbox::{Sandboxes, Workspace};
@@ -31,6 +33,8 @@ pub const PROXY_PORT: u16 = 3128;
 pub const OPEN_URL_PORT: u16 = 3129;
 /// Where `paths::sandbox_dir(id)` appears in the container.
 pub const CONTAINER_MOUNT_DIR: &str = "/mnt/container-sandbox";
+/// Where `paths::settings_mirror_dir(id)` appears in the container, read-only.
+pub const CONTAINER_SETTINGS_DIR: &str = "/mnt/container-sandbox-settings";
 
 /// How long the daemon stays with no connection and no running sandbox before exiting:
 /// lets a relaunch reuse it, and ends a daemon that started but never got a request.
@@ -38,11 +42,14 @@ const IDLE_EXIT: Duration = Duration::from_secs(2);
 const ACCEPT_POLL: Duration = Duration::from_millis(50);
 /// How often an idle daemon asks `container` whether a sandbox still runs.
 const RUNNING_CHECK: Duration = Duration::from_secs(2);
+/// How often the host's read-only settings are checked for changes.
+const SETTINGS_SYNC: Duration = Duration::from_secs(1);
 
 #[derive(Serialize, Deserialize)]
 pub enum Request {
     /// Create sandbox `name` (or a new uuid) if missing, and write its `start.sh`.
     /// `detach`: the task for a headless run. `workspace`: mounted at the same path.
+    /// `setting_mounts`: from the CLI's environment; used when the sandbox is created.
     Run {
         name: Option<String>,
         agent: String,
@@ -50,6 +57,7 @@ pub enum Request {
         detach: Option<String>,
         workspace: PathBuf,
         read_only: bool,
+        setting_mounts: Vec<Mount>,
     },
     Stop { id: String },
     Rm { id: String },
@@ -90,6 +98,15 @@ pub fn run() -> Result<()> {
     {
         let egress = egress.clone();
         thread::spawn(move || open_url::serve(SocketAddr::from((any, OPEN_URL_PORT)), &egress));
+    }
+    {
+        let sandboxes = sandboxes.clone();
+        thread::spawn(move || {
+            loop {
+                thread::sleep(SETTINGS_SYNC);
+                sandboxes.sync_settings();
+            }
+        });
     }
 
     let open = Arc::new(Mutex::new(0usize));
@@ -165,7 +182,7 @@ fn serve_connection(sandboxes: &Sandboxes, connection: UnixStream) -> Result<()>
     let mut reader = BufReader::new(connection.try_clone()?);
     let mut line = String::new();
     reader.read_line(&mut line)?;
-    let reply = match handle(sandboxes, serde_json::from_str(&line)?) {
+    let reply = match handle_request(sandboxes, serde_json::from_str(&line)?) {
         Ok(reply) => reply,
         Err(error) => Reply::Error(format!("{error:#}")),
     };
@@ -175,7 +192,7 @@ fn serve_connection(sandboxes: &Sandboxes, connection: UnixStream) -> Result<()>
     Ok(())
 }
 
-fn handle(sandboxes: &Sandboxes, request: Request) -> Result<Reply> {
+fn handle_request(sandboxes: &Sandboxes, request: Request) -> Result<Reply> {
     Ok(match request {
         Request::Run {
             name,
@@ -184,10 +201,12 @@ fn handle(sandboxes: &Sandboxes, request: Request) -> Result<Reply> {
             detach,
             workspace,
             read_only,
+            setting_mounts,
         } => {
             let workspace = Workspace {
                 path: workspace,
                 read_only,
+                setting_mounts,
             };
             let (id, running) = sandboxes.prepare_run(
                 name,

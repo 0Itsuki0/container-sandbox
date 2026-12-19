@@ -1,13 +1,23 @@
-use serde_json::json;
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use super::{AgentProvider, StartMode};
+use anyhow::{Context, Result};
+use serde_json::json;
+
+use super::{AgentProvider, Mount, StartMode};
+use crate::shell::quote;
 use crate::egress::{
     Claude, PLACEHOLDER_ACCESS_TOKEN, PLACEHOLDER_REFRESH_TOKEN, RealCredential, ServiceAuth,
 };
 
 /// Claude asks once whether to use a detected key, like on the host; the proxy sets the real one.
 const PLACEHOLDER_API_KEY: &str = "sk-ant-api03-proxy-managed";
+/// Claude's config dir in the container: set explicitly by `startup_script` (not left to the
+/// image's `HOME` / `CLAUDE_CONFIG_DIR`), so it's where `setting_mounts` puts things.
+const CONTAINER_CONFIG_DIR: &str = "/home/agent/.claude";
+/// Shared read-only, from the host's `~/.claude`.
+/// Not `~/.claude.json`, `history.jsonl`, `ide/`, `plugins/`, …: host state, secrets, macOS binaries.
+const READ_ONLY_SETTINGS: [&str; 6] = ["CLAUDE.md", "settings.json", "agents", "commands", "skills", "output-styles"];
 
 impl AgentProvider for Claude {
     fn image(&self) -> &'static str {
@@ -15,19 +25,21 @@ impl AgentProvider for Claude {
     }
 
     fn startup_script(&self, mode: &StartMode) -> String {
+        let mut script = format!("export CLAUDE_CONFIG_DIR={CONTAINER_CONFIG_DIR}\n");
         // Placeholders only, so writing them inline exposes nothing.
-        let mut script = match self.credential() {
+        match self.credential() {
             Some(RealCredential::ApiKey(_)) => {
-                format!("export ANTHROPIC_API_KEY={PLACEHOLDER_API_KEY}\n")
+                script.push_str(&format!("export ANTHROPIC_API_KEY={PLACEHOLDER_API_KEY}\n"));
             }
-            Some(oauth) => match credentials_file(&oauth) {
-                Some(content) => format!(
-                    "mkdir -p ~/.claude && cat > ~/.claude/.credentials.json <<'EOF'\n{content}\nEOF\n"
-                ),
-                None => String::new(),
-            },
-            None => String::new(),
-        };
+            Some(oauth) => {
+                if let Some(content) = credentials_file(&oauth) {
+                    script.push_str(&format!(
+                        "mkdir -p \"$CLAUDE_CONFIG_DIR\" && cat > \"$CLAUDE_CONFIG_DIR/.credentials.json\" <<'EOF'\n{content}\nEOF\n"
+                    ));
+                }
+            }
+            None => {}
+        }
         let args = match mode {
             StartMode::Interactive => String::new(),
             StartMode::Resume { session_id } => format!(" --resume {}", quote(session_id)),
@@ -38,9 +50,53 @@ impl AgentProvider for Claude {
         script.push_str(&format!("exec claude --dangerously-skip-permissions{args}"));
         script
     }
+
+    fn setting_mounts(&self, workspace: &Path) -> Result<Vec<Mount>> {
+        let host = host_config_dir()?;
+        let container = Path::new(CONTAINER_CONFIG_DIR);
+        let mut mounts: Vec<Mount> = READ_ONLY_SETTINGS
+            .iter()
+            .map(|name| Mount {
+                host: host.join(name),
+                container: container.join(name),
+                read_only: true,
+            })
+            .collect();
+        // Same folder name on both sides (the workspace has the same path):
+        // a session started in the sandbox resumes on the host, and the other way round.
+        let project = Path::new("projects").join(project_dir_name(workspace));
+        mounts.push(Mount {
+            host: host.join(&project),
+            container: container.join(&project),
+            read_only: false,
+        });
+        Ok(mounts)
+    }
 }
 
-/// `~/.claude/.credentials.json` for an OAuth credential: placeholders, real expiry and scopes.
+/// The host's Claude config dir: `CLAUDE_CONFIG_DIR` if set (as Claude honours it), else `~/.claude`.
+fn host_config_dir() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
+        return Ok(dir.into());
+    }
+    let home = std::env::home_dir()
+        .context("could not determine the home directory; set CLAUDE_CONFIG_DIR")?;
+    Ok(home.join(".claude"))
+}
+
+/// Claude's folder name for a project under `~/.claude/projects`: every UTF-16 unit that isn't
+/// an ASCII letter or digit becomes `-` (Claude is JavaScript; `/tmp/a.b_c d` → `-tmp-a-b-c-d`, tested).
+fn project_dir_name(path: &Path) -> String {
+    path.to_string_lossy()
+        .encode_utf16()
+        .map(|unit| match u8::try_from(unit) {
+            Ok(byte) if byte.is_ascii_alphanumeric() => char::from(byte),
+            _ => '-',
+        })
+        .collect()
+}
+
+/// `.credentials.json` (in the config dir) for an OAuth credential: placeholders, real expiry and scopes.
 fn credentials_file(cred: &RealCredential) -> Option<String> {
     let RealCredential::OAuth { expires_at, scopes, .. } = cred else {
         return None;
@@ -55,11 +111,6 @@ fn credentials_file(cred: &RealCredential) -> Option<String> {
         }
     });
     Some(file.to_string())
-}
-
-/// `text` as one shell word.
-fn quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 #[cfg(test)]
@@ -92,7 +143,9 @@ mod tests {
     #[test]
     fn api_key_mode_exports_a_placeholder_key() {
         let script = Claude::new(Some("real-key")).startup_script(&StartMode::Interactive);
-        assert!(script.starts_with(&format!("export ANTHROPIC_API_KEY={PLACEHOLDER_API_KEY}\n")));
+        assert!(script.starts_with(&format!(
+            "export CLAUDE_CONFIG_DIR=/home/agent/.claude\nexport ANTHROPIC_API_KEY={PLACEHOLDER_API_KEY}\n"
+        )));
         assert!(!script.contains("real-key"));
     }
 
@@ -101,7 +154,9 @@ mod tests {
         let claude = Claude::new(None);
         claude.set_credential(oauth());
         let script = claude.startup_script(&StartMode::Interactive);
-        assert!(script.starts_with("mkdir -p ~/.claude && cat > ~/.claude/.credentials.json <<'EOF'\n"));
+        assert!(script.starts_with(
+            "export CLAUDE_CONFIG_DIR=/home/agent/.claude\nmkdir -p \"$CLAUDE_CONFIG_DIR\" && cat > \"$CLAUDE_CONFIG_DIR/.credentials.json\" <<'EOF'\n"
+        ));
         assert!(!script.contains("real-access"));
         assert!(script.ends_with("\nEOF\nexec claude --dangerously-skip-permissions"));
     }
@@ -109,7 +164,10 @@ mod tests {
     #[test]
     fn without_credential_only_execs_claude() {
         let script = Claude::new(None).startup_script(&StartMode::Interactive);
-        assert_eq!(script, "exec claude --dangerously-skip-permissions");
+        assert_eq!(
+            script,
+            "export CLAUDE_CONFIG_DIR=/home/agent/.claude\nexec claude --dangerously-skip-permissions"
+        );
     }
 
     #[test]
@@ -119,6 +177,28 @@ mod tests {
         assert!(resume.ends_with("exec claude --dangerously-skip-permissions --resume 'abc'"));
         let headless = claude.startup_script(&StartMode::Headless { prompt: "fix it's bug", session_id: "abc" });
         assert!(headless.ends_with(r"-p --session-id 'abc' -- 'fix it'\''s bug'"));
+    }
+
+    #[test]
+    fn project_dir_name_matches_claude() {
+        assert_eq!(project_dir_name(Path::new("/tmp/a.b_c d")), "-tmp-a-b-c-d");
+        assert_eq!(
+            project_dir_name(Path::new("/Users/itsuki/Desktop/container-sandbox")),
+            "-Users-itsuki-Desktop-container-sandbox"
+        );
+    }
+
+    #[test]
+    fn setting_mounts_share_settings_read_only_and_the_project_read_write() -> Result<()> {
+        let mounts = Claude::new(None).setting_mounts(Path::new("/Users/me/app"))?;
+        let host = host_config_dir()?;
+        let read_only: Vec<_> = mounts.iter().filter(|m| m.read_only).map(|m| m.container.clone()).collect();
+        assert_eq!(read_only.len(), 6);
+        assert!(read_only.contains(&Path::new("/home/agent/.claude/settings.json").to_path_buf()));
+        let project = mounts.iter().find(|m| !m.read_only).unwrap();
+        assert_eq!(project.host, host.join("projects/-Users-me-app"));
+        assert_eq!(project.container, Path::new("/home/agent/.claude/projects/-Users-me-app"));
+        Ok(())
     }
 
     #[test]
