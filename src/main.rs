@@ -4,8 +4,20 @@ use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use cli::Cli;
 
+// Maybe forwarding all additional arguments directly to container, such as app storage and etc.
 fn main() -> Result<()> {
-    let _cli = Cli::parse();
+    // let _cli = Cli::parse();
+
+    let status = std::process::Command::new("container")
+        .args(["run", "-it", "--rm", "docker.io/sbx/claude:latest"])
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status()
+        .context("failed to run `container`")?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
     // ensure!(
     //     cli.from.agent != cli.to.agent,
     //     "source and destination agents must be different"

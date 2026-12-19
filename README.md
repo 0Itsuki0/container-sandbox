@@ -4,6 +4,166 @@ A sandbox for AI-agents build on top of Apple Container.
 
 An analog of docker sandbox.
 
+## Egress Interception Design
+
+A minimal Rust proxy (`src/egress/`). Each service the agent uses implements one trait; the proxy core only routes connections and calls it.
+
+```rust
+trait ServiceAuth {
+    /// Whether to terminate TLS for `host`. Decided at CONNECT, before any request is visible.
+    fn intercepts(&self, host: &str) -> bool;
+
+    /// Rewrite an outbound request: placeholder → real. The URI is absolute (`https://host/path`).
+    async fn on_request(&self, req: Request<Body>, cred: Option<&RealCredential>) -> Result<Request<Body>>;
+
+    /// Rewrite a response: real → placeholder. Returns the credential a login or refresh issued.
+    async fn on_response(&self, uri: &Uri, res: Response<Body>, cred: Option<&RealCredential>)
+        -> Result<(Response<Body>, Option<RealCredential>)>;
+
+    /// The placeholder credentials file to pre-write in the container: path under home, content.
+    fn credential_file(&self, cred: &RealCredential) -> Option<(&'static str, String)>;
+}
+
+/// The real secret, held on the host. The container only ever sees placeholders.
+enum RealCredential {
+    ApiKey(Secret),
+    OAuth { access_token: Secret, refresh_token: Secret, expires_at: SystemTime, scopes: Vec<String> },
+}
+
+struct Claude; // impl ServiceAuth
+```
+
+Why the hooks are async and take/return the request and response: bodies stream (Claude's responses are SSE), so a hook reads a body only where it must (the token endpoint) and passes every other one through unbuffered. `on_response` gets `cred` because a refresh response may omit `refresh_token` / `scope`, and the previous ones stay valid. `scopes` is kept for the pre-written credentials file.
+
+Usage:
+
+```rust
+let egress = Agent::Claude.start_egress(bind, sandbox_id)?; // agent and sandbox id are inputs
+egress.addr();             // point the container's HTTPS_PROXY here
+egress.ca_cert_pem();      // the container must trust this CA
+egress.credential_file();  // pre-write this when a credential already exists
+drop(egress);              // stops the proxy
+```
+
+- Runs in-process, on its own thread, for the lifetime of the container: no daemon, and the CA's private key never leaves memory.
+- New CA per run.
+- `RealCredential` is stored in the macOS Keychain: service `container-sandbox`, account = sandbox id (`sbx --name`-like name if given, otherwise a uuid). One entry per sandbox, so sandboxes never share a refresh token.
+
+Connection flow:
+1. Container sends `CONNECT host:port`.
+2. Port 443 and `intercepts(host)` is true → terminate TLS, call `on_request` / `on_response`.
+3. Otherwise → pass the encrypted bytes through untouched. All hosts are allowed.
+4. Any other proxy request (plain `http://`) → forwarded untouched. No hooks: credentials only travel over TLS.
+
+TLS uses `aws-lc-rs` (rustls' default): rustls deprecates `ring` because it has no post-quantum key exchange. Costs ~1.5 MB of binary size and a C compiler at build time.
+
+Why `intercepts` is needed: once a connection is passed through, the proxy never sees a request, so the decision cannot be left to `on_request`. Intercepting every host instead would decrypt all traffic and break clients that pin certificates.
+
+Why a trait and not a config table: each provider's differences (hosts, headers, body format, field names, placeholders) stay in its own code instead of growing a shared config schema. Which method a service uses (API key or OAuth) is a `match` on `RealCredential` inside the impl.
+
+`Claude`:
+
+| Hook | Host / path | Credential | Action |
+|---|---|---|---|
+| `intercepts` | `api.anthropic.com`, `mcp-proxy.anthropic.com`, `platform.claude.com` | — | true |
+| `on_request` | `api.anthropic.com`, `mcp-proxy.anthropic.com` | `ApiKey` | set `x-api-key` |
+| `on_request` | `api.anthropic.com`, `mcp-proxy.anthropic.com` | `OAuth` | `Authorization: Bearer` placeholder → real access token |
+| `on_request` | `platform.claude.com/v1/oauth/token` (refresh) | `OAuth` | body: placeholder refresh token → real |
+| `on_request` | `platform.claude.com/v1/oauth/token` (login) | none | pass as is (code + PKCE verifier, nothing to swap) |
+| `on_request` | `platform.claude.com/v1/oauth/token` | any | `accept-encoding: identity`, so the response is readable |
+| `on_response` | `platform.claude.com/v1/oauth/token` | — | tokens → `sk-ant-oat01-proxy-managed` / `sk-ant-ort01-proxy-managed`, keep `expires_in`; return `RealCredential::OAuth` (saved to Keychain before the response reaches Claude) |
+| `credential_file` | — | `OAuth` | `.claude/.credentials.json`: placeholders, real `expiresAt` (ms), `scopes` |
+
+The refresh-token swap is a string replace on the body, so it works whether the body is JSON or form-encoded.
+
+## Decisions
+
+- use kit images directly, for example: `docker.io/sbx/claude:latest`
+    - https://hub.docker.com/u/sbx
+    - reason: no manual version management, holding a different docker file for each agent to support
+- egress for handling credentials (generic logic, specific client).
+    - reuse the `egress-gateway` of strands box (for `secret.ref`, use `credsd://` or a [secret-source.<scheme>] table)
+    - agent login, ax: anthropic.com (for endpoints and specification examples: https://github.com/docker/sandbox-kit-spec/tree/main/examples).
+    ```yaml
+    - type: com.docker.sandbox/credential@1
+        name: Anthropic access
+        # optional, faithfully: v2 credentials default to not-required and the
+        # v3 default inverts (an entry is required unless it opts out). A
+        # required credential warns at create when the CLI has no literal
+        # value to ship — which an OAuth record never is; OAuth lives with the
+        # daemon's token manager and the proxy, not the wire payload. Claude
+        # runs without any binding at all (it falls back to /login), so
+        # required would warn spuriously on exactly the healthy OAuth setup.
+        optional: true
+        description: Anthropic API access (API key or claude.ai OAuth)
+        config:
+        service: anthropic
+        phase: runtime
+        # No proxyManaged here, faithfully: that flag unconditionally
+        # plants the env var as an in-container sentinel whether or not a
+        # host credential is bound — for agents that refuse API-key mode
+        # without the variable present. Claude Code instead derives its
+        # mode from the surfaced credential state (the settings.json hook
+        # below), so a phantom ANTHROPIC_API_KEY would falsely signal key
+        # auth on hosts with no credential at all.
+        apiKey:
+            name: ANTHROPIC_API_KEY
+            # MIGRATION NOTE: v2 also carried inject rules for
+            # console.anthropic.com and claude.ai — domains its own allowlist
+            # never admitted, so the proxy could never fire them. v3's
+            # inject-within-allow validation surfaces exactly that dead
+            # config; the rules are dropped rather than the allowlist
+            # widened, preserving observable behavior.
+            inject:
+            - {domain: api.anthropic.com, header: x-api-key, format: "%s"}
+            - {domain: mcp-proxy.anthropic.com, header: x-api-key, format: "%s"}
+        oauth:
+            tokenEndpoint: {host: platform.claude.com, path: /v1/oauth/token}
+            sentinels:
+            accessToken: sk-ant-oat01-proxy-managed
+            refreshToken: sk-ant-ort01-proxy-managed
+            # Full fidelity with v2's credentialFile.template, declaratively:
+            # expiresAt renders as a JSON number, scopes as a JSON array, and
+            # primaryApiKey — the declarative counterpart of the template's
+            # {{if .PrimaryApiKey}} — omits its key when no key is captured.
+            # The structure is JSON-encoded after substitution, so the output
+            # is well-formed no matter what the values contain.
+            credentialFile:
+            path: ~/.claude/.credentials.json
+            structure:
+                claudeAiOauth:
+                accessToken: "{{.AccessToken}}"
+                refreshToken: "{{.RefreshToken}}"
+                expiresAt: "{{.ExpiresAt}}"
+                scopes: "{{.Scopes}}"
+                primaryApiKey: "{{.PrimaryApiKey}}"
+    ```
+    - other ones such as github?
+    - The container's credential file is a placeholder just like sbx, ex: `~/.claude/.credentials.json`, except for the `expiresAt` field, the `expiresAt`  will be the *real* expiry.
+        - Reason: Using the real `expiresAt` and letting Claude trigger the token refresh.
+        - Flow:
+            1. Claude sees the token is close to expiring (or gets a 401) and POSTs to platform.claude.com/v1/oauth/token with the placeholder refresh token.
+            2. The gateway intercepts it, swaps in the real refresh token, and forwards the request.
+            3. Anthropic returns new real tokens. The gateway stores them (back into credsd) and returns placeholders plus the real expires_in to Claude.
+            4. Claude updates its file with the new expiry and keeps going.
+        - Advantages:
+            - One refresher. Only the gateway calls the token endpoint, and only when Claude asks. Nothing refreshes on a separate timer.
+            - Accurate state. Claude's own expiry handling stays correct, with no fake values.
+        - What this needs in the gateway, beyond header injection (one handler is enough to handle both login and refresh)
+            - initial login:
+                1. /login in the container. You open the URL (pasting it, or via a forwarder) and paste the code back.
+                2. Claude POSTs the code to platform.claude.com/v1/oauth/token.
+                3. The gateway intercepts the response, stores the real access and refresh tokens in credsd, and returns placeholders with the real expires_in.
+                4. Claude writes its .credentials.json with placeholders and the real expiry.
+                5. Later refreshes take the same path, as in the earlier flow.
+            - refresh:
+                1. Request body rewrite on the token endpoint: placeholder refresh token → real one.
+                2. Response body rewrite: real tokens → placeholders, with expiry passed through.
+                3. Write-back: store the new real tokens in credsd.
+        - attention point (but doesn't apply in this case): if your host Claude uses the same login, the two can invalidate each other when refresh tokens rotate. Why it doesn't apply? I don't even know where are the oauth credentials stored in my host machine so the user will have to run the `/login` command in the sandbox anyway, just like `sbx`.
+    - for secret.ref, use `credsd://` or a [secret-source.<scheme>] table
+
+
 ## Approach Memo
 
 ### With Kit image
@@ -42,6 +202,8 @@ restricted set a normal container gets. That means no container can start. To ru
 
 Base command using base image: `container run -it --rm docker/sandbox-templates:claude-code`
 
+(or the *new* template: `container run -it --rm  dhi.io/sbx-templates:claude-code-docker`. Docker calls it new but it is as stale as the one above. kit seems to be the only source that provides up-to-date (or almost) ones.)
+
 1. Host files: none visible
 
 - This is a microVM, not a plain container. It runs its own Linux kernel (6.12.28, arm64), boots from virtio disks, and has no /.dockerenv.
@@ -62,6 +224,113 @@ fails, and Claude couldn't start a daemon with sudo.
 - To get container support, either start the sandbox with Docker-in-sandbox or socket access turned on, or let Claude install
 docker.io/containerd with sudo apt and run a daemon inside the VM. Since Claude is root in a VM with its own kernel, that would probably work.
 
+
+| What differs | `docker.io/sbx/claude:latest` | `docker/sandbox-templates:claude-code` |
+|---|---|---|
+| Default launch, verified from the arm64 image configs | `claude --dangerously-skip-permissions` | `tini -- claude --dangerously-skip-permissions` |
+| Docker tools in your test | `dockerd` and `containerd` present, but runtime restrictions blocked nested Docker | Docker CLI present, `dockerd` absent |
+| `sbx` configuration | Includes files that `sbx` reads when it creates a sandbox | Standard agent image |
+
+### With `sbx run claude`
+
+No additional configuration / customization
+
+1. Host files: 2
+
+- Host path: directory running the sandbox; Inside the sandbox: same path, access: read/write
+- root skills folder; inside the sandbox: `/home/agent/.claude/skills`, access: ready only. However this is NOT the host skills, it is purely empty. Specifically, *nothing from the host ~/.claude was inherited.*
+- The sandbox is in *direct mode*, aka: when Claude edit or commit in the project folder, the change shows up on your Mac right away.  (implemented with `virtiofs`)
+- The folder above it (/Users/itsuki/Desktop) is an empty placeholder that holds only container-sandbox. Claude can't see your other
+Desktop files, your home folder, ~/.ssh, or other projects.
+- The host's DNS settings (/etc/resolv.conf) are also passed in read-only, but that's a setting, not files.
+
+2. Network: full outbound internet
+- All outbound traffic goes through a proxy on the host (gateway.docker.internal:3128). With no extra configuration, it currently lets everything Claude tried through
+- Services on Mac are reachable through host.docker.internal, if the network policy allows the port.
+
+**Important: Credential Handling**
+
+Even though the login is run with the `/login` command, `.credentials.json` only holds placeholder tokens, and the proxy swaps in the real ones on each request.
+
+3. Starting Docker containers: yes
+
+- The Docker engine (v29.10.2) runs inside the sandbox, not on your Mac's Docker. Its images and data live on the sandbox's own
+disk, and docker ps here won't show your host's containers.
+- Bind mounts (-v) can only reach what the sandbox can see. Mounting /Users/itsuki/Desktop showed just container-sandbox, so
+containers can't reach the rest of your Mac either.
+- To reach a container's port from your Mac, you'd need to publish it with sbx port publish my-sandbox <port>:<port>.
+
+### Credential handling difference
+
+Behavior when running `/login`:
+- sbx: Open the webpage directly on the host machine and we authorize (exact same behavior as if we were running it directly in the host)
+- container: prompt for pasting the URL, and paste back a token
+
+Credential storage:
+- sbx: within the proxy and `.credentials.json` only holds placeholder tokens
+- container: directly within `.credentials.json`
+
+Two capabilities causing this:
+- `open-url@1` to open the browser on the host machine
+- `credential@1`: OAuth through the proxy
+
+To reproduce this
+- Opening URLs: set `BROWSER` (an env) in the container to a small script that sends the URL to a listener on your host, which runs open
+"$url". (Claude might not be using `xdg-open` instead so install the script under both name space)
+    - Browser:
+
+    ```bash
+    docker run -it -e BROWSER=/usr/local/bin/host-open my-image     # at run time
+    ```
+    or
+    ```Dockerfile
+    ENV BROWSER=/usr/local/bin/host-open                            # baked into the image
+    ```
+    - xdg-open: Script inside the container (/usr/local/bin/host-open, also copied or symlinked as /usr/local/bin/xdg-open) and listener on the mac side.
+        - script
+
+        ```bash
+        #!/bin/sh
+        curl -s --max-time 5 --data-binary "$1" http://host.docker.internal:8899/ >/dev/null || echo "Open this URL: $1"
+        ```
+
+        - mac listener:
+
+        ```py
+        # host_open.py — run with: python3 host_open.py
+        import subprocess
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        def do_POST(self):
+            url = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode().strip()
+            subprocess.run(["open", url])
+            self.send_response(204)
+            self.end_headers()
+        ```
+
+- Credentials: run an egress proxy that intercepts TLS (mitmproxy, for example), with its CA trusted in the container. It would
+capture the real tokens from `platform.claude.com/v1/oauth/token`, give the container placeholder tokens, and swap them back on
+requests to `api.anthropic.com`. This is the hard part, and you'd also need to handle token refresh.
+
+### difference between sbx and direct ruining from host
+
+#### highlight, opened file not reflect to the sandboxed claude
+- How it works on host: the VS Code or JetBrains extension starts a small local WebSocket server and writes a lock file to ~/.claude/ide/<port>.lock with the port and an auth token. Claude Code reads that file, connects to localhost:<port>, and the editor sends it the active file, the selection and diagnostics.
+- Why that breaks in the sandbox:
+    - No lock file. The sandbox's ~/.claude is its own folder, not your Mac's, and it has no ide/ directory. Claude Code can't even tell an editor is running.
+    - Different localhost. localhost here is the VM, not your Mac. Even with the lock file, Claude Code would have to reach the port through host.docker.internal. The extension may only listen on the Mac's own loopback, and the network policy would have to allow that port.
+    - Only the project folder is shared, so Claude Code couldn't learn anything from the editor's state files either.
+
+One possible solution (not tried)
+- mount only ~/.claude/ide (read-only is fine), plus
+- a small script that reads each *.lock and starts socat TCP-LISTEN:<port>,fork TCP:host.docker.internal:<port>, plus
+- a network policy rule allowing those ports.
+
+Do NOT mount the whole `~/.claude` because
+- The real credentials (.credentials.json) would sit in the sandbox, which undoes the proxy protection from before.
+- The sandbox's settings (bypass permissions, sbx-claude-hook hooks, status line) would be replaced by the host settings. Hooks
+that point to macOS paths or binaries wouldn't run on this Linux VM.
+- The Mac's Claude Code and this one would share history, sessions and state while both running.
 
 ## Q&A
 
@@ -144,16 +413,7 @@ There are also the options to
 
 
 
-フォルダがどのように扱われるのか
-Clone	読み取り専用	Sandbox内の専用clone
-デフォルト	読み書き	マウントされたホストファイルを直接扱う
-
-ネットワークアクセスがどのように制御されるのか
-サンドボックス内でDockerコンテナを起動した場合、どこで動くのか
-
-
-
-### Docker Reference
+## References
 
 - docker sandbox: https://docs.docker.com/sandboxes/
 - sandbox CLI: https://docs.docker.com/sandboxes-cli/
