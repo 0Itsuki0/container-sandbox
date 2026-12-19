@@ -1,0 +1,24 @@
+[package]
+name = "container-sandbox"
+version = "1.0.0"
+edition = "2024"
+authors = ["Itsuki <itsuki.enjoy@gmail.com>"]
+readme = "../README.md"
+keywords = ["cli", "terminal", "agent", "claude", "codex"]
+categories = ["command-line-interface", "command-line-utilities"]
+repository = "TODO"
+description = "TODO"
+license-file = "../LICENSE"
+
+[[bin]]
+name = "sync-session"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
