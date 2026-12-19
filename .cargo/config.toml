@@ -1,0 +1,3 @@
+# `cargo run` / `cargo test` sign the binary first: see scripts/sign-and-run.sh.
+[target.'cfg(target_os = "macos")']
+runner = "scripts/sign-and-run.sh"
