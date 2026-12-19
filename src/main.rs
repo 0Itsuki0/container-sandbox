@@ -3,7 +3,7 @@ mod cli;
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use cli::Cli;
-use container_sandbox::daemon::{self, MOUNT, OPEN_URL_PORT, PROXY_PORT};
+use container_sandbox::daemon::{self, CONTAINER_MOUNT_DIR, OPEN_URL_PORT, PROXY_PORT};
 use container_sandbox::paths;
 
 const SANDBOX_ID: &str = "default";
@@ -20,25 +20,27 @@ fn main() -> Result<()> {
     let api_key: Option<&str> = None;
 
     // Kept until the container exits: dropping it tells the daemon to tear the sandbox down.
-    let session = daemon::launch(SANDBOX_ID, agent, api_key)?;
-    let launched = &session.launched;
-    let proxy = format!("http://{}:{PROXY_PORT}", launched.gateway);
-    let open_url = format!("http://{}:{OPEN_URL_PORT}", launched.gateway);
-    let mount = format!("{}:{MOUNT}", paths::mount()?.display());
+    let open = || daemon::open_session(daemon::connect_or_start_daemon()?, SANDBOX_ID, agent, api_key);
+    // Once more if it fails: a daemon exiting after its last session can drop this connection.
+    let session = open().or_else(|_| open())?;
+    let container = &session.container;
+    let proxy = format!("http://{}:{PROXY_PORT}", container.gateway);
+    let open_url = format!("http://{}:{OPEN_URL_PORT}", container.gateway);
+    let mount = format!("{}:{CONTAINER_MOUNT_DIR}", paths::mount_dir()?.display());
     // `xdg-open` on PATH; also set as BROWSER below.
-    let script = format!("export PATH={MOUNT}/bin:$PATH\n{}", launched.startup_script);
+    let script = format!("export PATH={CONTAINER_MOUNT_DIR}/bin:$PATH\n{}", container.startup_script);
 
     let status = std::process::Command::new("container")
         .args(["run", "-it", "--rm", "--name", SANDBOX_ID])
-        .args(["--network", &launched.network, "--cap-drop", "NET_RAW", "-v", &mount])
+        .args(["--network", &container.network, "--cap-drop", "NET_RAW", "-v", &mount])
         .args(["-e", &format!("HTTPS_PROXY={proxy}")])
         .args(["-e", &format!("HTTP_PROXY={proxy}")])
         .args(["-e", &format!("https_proxy={proxy}")])
         .args(["-e", &format!("http_proxy={proxy}")])
-        .args(["-e", &format!("NODE_EXTRA_CA_CERTS={MOUNT}/ca.pem")])
-        .args(["-e", &format!("BROWSER={MOUNT}/bin/xdg-open")])
+        .args(["-e", &format!("NODE_EXTRA_CA_CERTS={CONTAINER_MOUNT_DIR}/ca.pem")])
+        .args(["-e", &format!("BROWSER={CONTAINER_MOUNT_DIR}/bin/xdg-open")])
         .args(["-e", &format!("CONTAINER_SANDBOX_OPEN_URL={open_url}")])
-        .args(["--entrypoint", "sh", &launched.image, "-c", &script])
+        .args(["--entrypoint", "sh", &container.image, "-c", &script])
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit())

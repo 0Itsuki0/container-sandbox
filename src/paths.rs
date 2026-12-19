@@ -11,26 +11,26 @@ pub fn app_dir() -> Result<PathBuf> {
 }
 
 /// The daemon's Unix socket.
-pub fn socket() -> Result<PathBuf> {
+pub fn daemon_socket() -> Result<PathBuf> {
     Ok(app_dir()?.join("daemon.sock"))
 }
 
 /// Held by the running daemon, so only one runs.
-pub fn lock() -> Result<PathBuf> {
+pub fn daemon_lock() -> Result<PathBuf> {
     Ok(app_dir()?.join("daemon.lock"))
 }
 
 /// The daemon's stdout and stderr.
-pub fn log() -> Result<PathBuf> {
+pub fn daemon_log() -> Result<PathBuf> {
     Ok(app_dir()?.join("daemon.log"))
 }
 
 /// Mounted into every container: the CA and the `xdg-open` helper.
-pub fn mount() -> Result<PathBuf> {
+pub fn mount_dir() -> Result<PathBuf> {
     Ok(app_dir()?.join("mount"))
 }
 
 /// The running sandboxes.
-pub fn registry() -> Result<PathBuf> {
+pub fn registry_file() -> Result<PathBuf> {
     Ok(app_dir()?.join("sandboxes.json"))
 }

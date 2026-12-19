@@ -9,7 +9,7 @@ use http::{HeaderValue, Request, Response, Uri};
 use http_body_util::BodyExt;
 use serde_json::Value;
 
-use super::service_auth::{Body, BoxFuture, RealCredential, Secret, ServiceAuth, full};
+use super::service_auth::{Body, BoxFuture, RealCredential, Secret, ServiceAuth, full_body};
 
 const API_HOSTS: [&str; 2] = ["api.anthropic.com", "mcp-proxy.anthropic.com"];
 const TOKEN_HOST: &str = "platform.claude.com";
@@ -30,7 +30,7 @@ impl Claude {
     }
 }
 
-fn is_api(uri: &Uri) -> bool {
+fn is_api_host(uri: &Uri) -> bool {
     uri.host().is_some_and(|host| API_HOSTS.contains(&host))
 }
 
@@ -39,7 +39,7 @@ fn is_token_endpoint(uri: &Uri) -> bool {
 }
 
 /// Replace `json[key]` with `placeholder`, returning the real value.
-fn take_string(json: &mut Value, key: &str, placeholder: &str) -> Option<String> {
+fn swap_in_placeholder(json: &mut Value, key: &str, placeholder: &str) -> Option<String> {
     let slot = json.get_mut(key)?;
     let real = slot.as_str()?.to_owned();
     *slot = Value::from(placeholder);
@@ -50,7 +50,7 @@ async fn on_request(
     mut req: Request<Body>,
     cred: Option<&RealCredential>,
 ) -> Result<Request<Body>> {
-    if is_api(req.uri()) {
+    if is_api_host(req.uri()) {
         let placeholder = format!("Bearer {PLACEHOLDER_ACCESS_TOKEN}");
         let has_placeholder = req
             .headers()
@@ -85,7 +85,7 @@ async fn on_request(
                 .replace(PLACEHOLDER_REFRESH_TOKEN, &refresh_token.0);
             parts.headers.remove(TRANSFER_ENCODING);
             parts.headers.insert(CONTENT_LENGTH, body.len().into());
-            return Ok(Request::from_parts(parts, full(body)));
+            return Ok(Request::from_parts(parts, full_body(body)));
         }
     }
     Ok(req)
@@ -106,14 +106,14 @@ async fn on_response(
     );
     let mut json: Value = serde_json::from_slice(&body.collect().await?.to_bytes())?;
 
-    let access_token = take_string(&mut json, "access_token", PLACEHOLDER_ACCESS_TOKEN)
+    let access_token = swap_in_placeholder(&mut json, "access_token", PLACEHOLDER_ACCESS_TOKEN)
         .context("token response has no access_token")?;
     let previous = match cred {
         Some(RealCredential::OAuth { refresh_token, scopes, .. }) => Some((refresh_token, scopes)),
         _ => None,
     };
     // A refresh may omit refresh_token or scope; the previous ones stay valid.
-    let refresh_token = match take_string(&mut json, "refresh_token", PLACEHOLDER_REFRESH_TOKEN) {
+    let refresh_token = match swap_in_placeholder(&mut json, "refresh_token", PLACEHOLDER_REFRESH_TOKEN) {
         Some(token) => token,
         None => previous
             .map(|(token, _)| token.0.clone())
@@ -136,7 +136,7 @@ async fn on_response(
         expires_at: SystemTime::now() + Duration::from_secs(expires_in),
         scopes,
     };
-    Ok((Response::from_parts(parts, full(body)), Some(issued)))
+    Ok((Response::from_parts(parts, full_body(body)), Some(issued)))
 }
 
 impl ServiceAuth for Claude {
@@ -203,7 +203,7 @@ mod tests {
         if let Some(auth) = auth {
             req = req.header(AUTHORIZATION, auth);
         }
-        req.body(full(body.to_owned())).unwrap()
+        req.body(full_body(body.to_owned())).unwrap()
     }
 
     async fn text(body: Body) -> String {
@@ -265,7 +265,7 @@ mod tests {
     async fn replaces_issued_tokens_with_placeholders() -> Result<()> {
         let uri: Uri = "https://platform.claude.com/v1/oauth/token".parse()?;
         let body = r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600,"scope":"user:inference user:profile"}"#;
-        let res = Response::new(full(body));
+        let res = Response::new(full_body(body));
         let claude = claude(None);
         let (res, issued) = claude.on_response(&uri, res).await?;
         assert_eq!(claude.credential(), issued, "the issued credential is held in memory");
@@ -287,7 +287,7 @@ mod tests {
     #[tokio::test]
     async fn keeps_previous_refresh_token_when_response_omits_it() -> Result<()> {
         let uri: Uri = "https://platform.claude.com/v1/oauth/token".parse()?;
-        let res = Response::new(full(r#"{"access_token":"new-access","expires_in":3600}"#));
+        let res = Response::new(full_body(r#"{"access_token":"new-access","expires_in":3600}"#));
         let (_, issued) = claude(Some(oauth())).on_response(&uri, res).await?;
         let Some(RealCredential::OAuth { refresh_token, scopes, .. }) = issued else {
             panic!("expected an OAuth credential");

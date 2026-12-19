@@ -1,42 +1,47 @@
 //! The daemon: one per machine, like sbx's `sandboxd`. Owns the proxy, open-url, the networks
-//! and the registry. A CLI asks it to launch a sandbox over a Unix socket, and keeps that
+//! and the registry. A CLI opens a session for its sandbox over a Unix socket, and keeps that
 //! connection open for the sandbox's lifetime: when it closes, the daemon tears the sandbox down.
+//! When the last session ends, the daemon exits.
 
+mod client;
 mod open_url;
-mod server;
+mod sandbox;
 
+use std::fs::{File, Permissions};
 use std::io::{BufRead, BufReader, Write};
-use std::net::Ipv4Addr;
-use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::egress::Egress;
 use crate::paths;
+use crate::registry;
+use sandbox::{setup_sandbox, teardown_sandbox};
 
-pub use server::run;
+pub use client::{Session, connect_or_start_daemon, open_session};
 
 /// The proxy, on every sandbox network's gateway.
 pub const PROXY_PORT: u16 = 3128;
 /// The open-url listener, next to the proxy.
 pub const OPEN_URL_PORT: u16 = 3129;
-/// Where `paths::mount()` appears in the container.
-pub const MOUNT: &str = "/mnt/container-sandbox";
+/// Where `paths::mount_dir()` appears in the container.
+pub const CONTAINER_MOUNT_DIR: &str = "/mnt/container-sandbox";
 
 #[derive(Serialize, Deserialize)]
-struct Launch {
+struct SessionRequest {
     id: String,
     agent: String,
     api_key: Option<String>,
 }
 
-/// What the CLI needs to run the container.
+/// What the CLI needs to run the sandbox's container.
 #[derive(Serialize, Deserialize)]
-pub struct Launched {
+pub struct ContainerConfig {
     pub network: String,
     pub gateway: Ipv4Addr,
     pub image: String,
@@ -45,61 +50,94 @@ pub struct Launched {
 
 #[derive(Serialize, Deserialize)]
 enum Reply {
-    Launched(Launched),
+    Ready(ContainerConfig),
     Error(String),
 }
 
-/// A sandbox the daemon is running. Dropping it tells the daemon to tear the sandbox down.
-pub struct Session {
-    pub launched: Launched,
-    _connection: UnixStream,
-}
+/// Asks the host to open one http(s) URL. Installed as `xdg-open` and set as `BROWSER`.
+const OPEN_URL_HELPER: &str = r#"#!/bin/sh
+[ "$#" -eq 1 ] || { echo "usage: xdg-open URL" >&2; exit 2; }
+curl -sf --noproxy '*' -m 5 --data-binary "$1" "$CONTAINER_SANDBOX_OPEN_URL" >/dev/null && exit 0
+echo "Open this URL: $1" >&2
+exit 1
+"#;
 
-/// Ask the daemon to set up sandbox `id` running `agent`, starting the daemon if it isn't running.
-pub fn launch(id: &str, agent: &str, api_key: Option<&str>) -> Result<Session> {
-    let mut connection = connect()?;
-    let launch = Launch {
-        id: id.to_owned(),
-        agent: agent.to_owned(),
-        api_key: api_key.map(String::from),
-    };
-    writeln!(connection, "{}", serde_json::to_string(&launch)?)?;
+/// Sessions open now. The daemon exits when this drops back to zero.
+static OPEN_SESSIONS: Mutex<usize> = Mutex::new(0);
 
-    let mut line = String::new();
-    BufReader::new(&connection).read_line(&mut line)?;
-    match serde_json::from_str(&line).context("no reply from the daemon")? {
-        Reply::Launched(launched) => Ok(Session {
-            launched,
-            _connection: connection,
-        }),
-        Reply::Error(error) => Err(anyhow!(error)),
-    }
-}
-
-fn connect() -> Result<UnixStream> {
-    let socket = paths::socket()?;
-    if let Ok(connection) = UnixStream::connect(&socket) {
-        return Ok(connection);
-    }
+/// Run the daemon. Returns at once if another daemon holds the lock.
+pub fn run() -> Result<()> {
     std::fs::create_dir_all(paths::app_dir()?)?;
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(paths::log()?)?;
-    Command::new(std::env::current_exe()?)
-        .arg("daemon")
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        // Its own process group: Ctrl-C in this terminal must not reach it.
-        .process_group(0)
-        .spawn()
-        .context("failed to start the daemon")?;
-    for _ in 0..50 {
-        thread::sleep(Duration::from_millis(100));
-        if let Ok(connection) = UnixStream::connect(&socket) {
-            return Ok(connection);
-        }
+    let lock = File::create(paths::daemon_lock()?)?;
+    if lock.try_lock().is_err() {
+        return Ok(());
     }
-    Err(anyhow!("the daemon did not start; see {}", paths::log()?.display()))
+
+    // Left by a daemon that died: their containers trust a CA that no longer exists.
+    for sandbox in registry::list()? {
+        teardown_sandbox(None, &sandbox.id);
+    }
+
+    let any = Ipv4Addr::UNSPECIFIED;
+    let egress = Arc::new(Egress::start(SocketAddr::from((any, PROXY_PORT)))?);
+    write_mount_dir(&egress)?;
+    {
+        let egress = egress.clone();
+        thread::spawn(move || open_url::serve(SocketAddr::from((any, OPEN_URL_PORT)), &egress));
+    }
+
+    let socket = paths::daemon_socket()?;
+    // Stale from a dead daemon; safe to remove while holding the lock.
+    let _ = std::fs::remove_file(&socket);
+    for connection in UnixListener::bind(&socket)?.incoming() {
+        let Ok(connection) = connection else { continue };
+        *OPEN_SESSIONS.lock().unwrap() += 1;
+        let (egress, socket) = (egress.clone(), socket.clone());
+        thread::spawn(move || {
+            if let Err(error) = serve_session(&egress, connection) {
+                eprintln!("sandbox session failed: {error:#}");
+            }
+            // Held through exit, so no session is counted in between. The lock goes with the process.
+            let mut open = OPEN_SESSIONS.lock().unwrap();
+            *open -= 1;
+            if *open == 0 {
+                let _ = std::fs::remove_file(&socket);
+                std::process::exit(0);
+            }
+        });
+    }
+    drop(lock);
+    Ok(())
+}
+
+/// The CA and the open-url helper, mounted into every container.
+fn write_mount_dir(egress: &Egress) -> Result<()> {
+    let mount = paths::mount_dir()?;
+    std::fs::create_dir_all(mount.join("bin"))?;
+    std::fs::write(mount.join("ca.pem"), egress.ca_cert_pem())?;
+    let helper = mount.join("bin/xdg-open");
+    std::fs::write(&helper, OPEN_URL_HELPER)?;
+    std::fs::set_permissions(helper, Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+/// One CLI session: set up its sandbox, then tear it down when the CLI's connection closes.
+fn serve_session(egress: &Egress, connection: UnixStream) -> Result<()> {
+    let mut reader = BufReader::new(connection.try_clone()?);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let request: SessionRequest = serde_json::from_str(&line)?;
+
+    let reply = match setup_sandbox(egress, &request) {
+        Ok(container) => Reply::Ready(container),
+        Err(error) => Reply::Error(format!("{error:#}")),
+    };
+    let ready = matches!(reply, Reply::Ready(_));
+    writeln!(&connection, "{}", serde_json::to_string(&reply)?)?;
+    if ready {
+        // Blocks until the CLI exits or is killed.
+        let _ = reader.read_line(&mut line);
+    }
+    teardown_sandbox(Some(egress), &request.id);
+    Ok(())
 }

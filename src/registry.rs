@@ -16,12 +16,12 @@ pub struct Sandbox {
 }
 
 pub fn list() -> Result<Vec<Sandbox>> {
-    read(&paths::registry()?)
+    read(&paths::registry_file()?)
 }
 
 /// Record `sandbox`, replacing any entry with the same id.
 pub fn add(sandbox: Sandbox) -> Result<()> {
-    let path = paths::registry()?;
+    let path = paths::registry_file()?;
     let mut sandboxes = read(&path)?;
     sandboxes.retain(|existing| existing.id != sandbox.id);
     sandboxes.push(sandbox);
@@ -29,7 +29,7 @@ pub fn add(sandbox: Sandbox) -> Result<()> {
 }
 
 pub fn remove(id: &str) -> Result<()> {
-    let path = paths::registry()?;
+    let path = paths::registry_file()?;
     let mut sandboxes = read(&path)?;
     sandboxes.retain(|existing| existing.id != id);
     write(&path, &sandboxes)

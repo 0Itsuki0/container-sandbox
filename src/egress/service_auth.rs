@@ -65,7 +65,7 @@ impl fmt::Debug for Secret {
 }
 
 /// A body holding `bytes`.
-pub(crate) fn full(bytes: impl Into<Bytes>) -> Body {
+pub(crate) fn full_body(bytes: impl Into<Bytes>) -> Body {
     Full::new(bytes.into())
         .map_err(|never: Infallible| match never {})
         .boxed()

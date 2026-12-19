@@ -28,7 +28,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use super::ca::Ca;
 use super::keychain;
-use super::service_auth::{Body, ServiceAuth, full};
+use super::service_auth::{Body, ServiceAuth, full_body};
 
 /// A running proxy. Dropping it stops the proxy.
 pub struct Egress {
@@ -68,13 +68,13 @@ impl Subnet {
 }
 
 /// One sandbox the proxy serves.
-struct Route {
+struct SandboxRoute {
     sandbox_id: String,
     subnet: Subnet,
     auths: Vec<Arc<dyn ServiceAuth>>,
 }
 
-impl Route {
+impl SandboxRoute {
     /// Keychain account for `auth`'s credential in this sandbox.
     fn account(&self, auth: &dyn ServiceAuth) -> String {
         format!("{}/{}", self.sandbox_id, auth.service())
@@ -82,13 +82,13 @@ impl Route {
 }
 
 struct State {
-    routes: RwLock<Vec<Arc<Route>>>,
+    routes: RwLock<Vec<Arc<SandboxRoute>>>,
     ca: Ca,
     upstream_tls: TlsConnector,
 }
 
 impl State {
-    fn route(&self, ip: IpAddr) -> Option<Arc<Route>> {
+    fn route_for(&self, ip: IpAddr) -> Option<Arc<SandboxRoute>> {
         let routes = self.routes.read().unwrap();
         routes.iter().find(|route| route.subnet.contains(ip)).cloned()
     }
@@ -105,7 +105,7 @@ impl Egress {
         let state = Arc::new(State {
             routes: RwLock::default(),
             ca,
-            upstream_tls: upstream_tls()?,
+            upstream_tls: upstream_tls_connector()?,
         });
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -126,7 +126,7 @@ impl Egress {
     /// Serve connections from `subnet` as `sandbox_id`, with `auths`.
     /// An auth without a credential gets the one Keychain kept from its last launch.
     pub fn add(&self, sandbox_id: &str, subnet: Subnet, auths: Vec<Arc<dyn ServiceAuth>>) -> Result<()> {
-        let route = Route {
+        let route = SandboxRoute {
             sandbox_id: sandbox_id.to_owned(),
             subnet,
             auths,
@@ -150,7 +150,7 @@ impl Egress {
 
     /// The sandbox whose subnet `ip` is in.
     pub fn sandbox_of(&self, ip: IpAddr) -> Option<String> {
-        self.state.route(ip).map(|route| route.sandbox_id.clone())
+        self.state.route_for(ip).map(|route| route.sandbox_id.clone())
     }
 
     /// The CA certificate (PEM) the container must trust.
@@ -170,7 +170,7 @@ impl Drop for Egress {
     }
 }
 
-fn upstream_tls() -> Result<TlsConnector> {
+fn upstream_tls_connector() -> Result<TlsConnector> {
     let roots = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
@@ -182,8 +182,8 @@ fn upstream_tls() -> Result<TlsConnector> {
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
-fn status(code: StatusCode) -> Response<Body> {
-    let mut res = Response::new(full(Bytes::new()));
+fn empty_response(code: StatusCode) -> Response<Body> {
+    let mut res = Response::new(full_body(Bytes::new()));
     *res.status_mut() = code;
     res
 }
@@ -202,10 +202,10 @@ async fn serve(
             accepted = listener.accept() => {
                 let Ok((stream, peer)) = accepted else { continue };
                 // Only registered sandboxes; anything else (LAN, other networks) is dropped.
-                let Some(route) = state.route(peer.ip()) else { continue };
+                let Some(route) = state.route_for(peer.ip()) else { continue };
                 let state = state.clone();
                 tokio::spawn(async move {
-                    let service = service_fn(move |req| handle(state.clone(), route.clone(), req));
+                    let service = service_fn(move |req| handle_proxy_request(state.clone(), route.clone(), req));
                     let _ = http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), service)
                         .with_upgrades()
@@ -217,17 +217,17 @@ async fn serve(
 }
 
 /// Answer one proxy request: CONNECT opens a tunnel, anything else is plain HTTP.
-async fn handle(
+async fn handle_proxy_request(
     state: Arc<State>,
-    route: Arc<Route>,
+    route: Arc<SandboxRoute>,
     req: Request<Incoming>,
 ) -> Result<Response<Body>, Infallible> {
     if req.method() != Method::CONNECT {
         let res = forward_plain(req).await;
-        return Ok(res.unwrap_or_else(|_| status(StatusCode::BAD_GATEWAY)));
+        return Ok(res.unwrap_or_else(|_| empty_response(StatusCode::BAD_GATEWAY)));
     }
     let Some(authority) = req.uri().authority().cloned() else {
-        return Ok(status(StatusCode::BAD_REQUEST));
+        return Ok(empty_response(StatusCode::BAD_REQUEST));
     };
     tokio::spawn(async move {
         let Ok(upgraded) = hyper::upgrade::on(req).await else {
@@ -243,7 +243,7 @@ async fn handle(
             _ => tunnel(client, &authority).await,
         };
     });
-    Ok(status(StatusCode::OK))
+    Ok(empty_response(StatusCode::OK))
 }
 
 /// Forward a plain `http://` request untouched. Credentials only travel over TLS, so no hooks.
@@ -272,7 +272,7 @@ async fn tunnel(mut client: TokioIo<Upgraded>, authority: &Authority) -> Result<
 /// Terminate TLS for `host` and send each request through `auth`'s hooks.
 async fn intercept(
     state: Arc<State>,
-    route: Arc<Route>,
+    route: Arc<SandboxRoute>,
     auth: Arc<dyn ServiceAuth>,
     client: TokioIo<Upgraded>,
     host: String,
@@ -286,8 +286,8 @@ async fn intercept(
         let (state, route, auth) = (state.clone(), route.clone(), auth.clone());
         let (host, upstream) = (host.clone(), upstream.clone());
         async move {
-            let res = forward(&state, &route, auth.as_ref(), &host, &upstream, req).await;
-            Ok::<_, Infallible>(res.unwrap_or_else(|_| status(StatusCode::BAD_GATEWAY)))
+            let res = forward_intercepted(&state, &route, auth.as_ref(), &host, &upstream, req).await;
+            Ok::<_, Infallible>(res.unwrap_or_else(|_| empty_response(StatusCode::BAD_GATEWAY)))
         }
     });
     http1::Builder::new()
@@ -296,9 +296,9 @@ async fn intercept(
     Ok(())
 }
 
-async fn forward(
+async fn forward_intercepted(
     state: &State,
-    route: &Route,
+    route: &SandboxRoute,
     auth: &dyn ServiceAuth,
     host: &str,
     upstream: &Mutex<Option<SendRequest<Body>>>,
