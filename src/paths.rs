@@ -38,19 +38,14 @@ pub(crate) fn mount_sources_dir(id: &str) -> Result<PathBuf> {
     Ok(app_dir()?.join("mount-sources").join(id))
 }
 
-/// Every sandbox.
-pub(crate) fn registry_file() -> Result<PathBuf> {
-    Ok(app_dir()?.join("sandboxes.json"))
+/// Every sandbox: one `<name>.json` each.
+pub(crate) fn registry_dir() -> Result<PathBuf> {
+    Ok(app_dir()?.join("registry"))
 }
 
 /// Sandbox `name`'s own settings: `<agent>/`, its agent's config folder.
 pub(crate) fn sandbox_settings_dir(name: &str) -> Result<PathBuf> {
     Ok(app_dir()?.join("sandbox-settings").join(name))
-}
-
-/// Locked while `sandboxes.json` is changed (by `registry`).
-pub(crate) fn registry_lock_file() -> Result<PathBuf> {
-    Ok(app_dir()?.join("sandboxes.lock"))
 }
 
 /// Locked while sandbox `name` is changed (`sandbox_lock`). Outside its folders: `rm` deletes those.

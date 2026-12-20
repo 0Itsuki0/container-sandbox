@@ -45,9 +45,7 @@ pub fn run(
         && let Some(existing) = registry::find(requested_name)?
     {
         warn_creation_settings_ignored(&existing, read_only, &publish, &volumes);
-        if !existing.config_home.as_os_str().is_empty() {
-            config_home = choose_config_home(requested_name, &existing.config_home, config_home)?;
-        }
+        config_home = choose_config_home(requested_name, &existing.config_home, config_home)?;
     }
     let mut request = DaemonRequest::PrepareRun {
         name,

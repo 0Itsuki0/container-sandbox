@@ -1,28 +1,24 @@
-//! Every sandbox, running or stopped, in `~/Library/Application Support/container-sandbox/sandboxes.json`.
-//! Changed by the daemon (`run`) and the CLI (`rm`), read by both: each change takes the registry's
-//! own lock around reading, changing and writing it; written atomically, so a reader never sees it
-//! half-written.
+//! Every sandbox, running or stopped: one file per sandbox, `registry/<name>.json` under
+//! `~/Library/Application Support/container-sandbox`. Not in the sandbox's own folder: that one is
+//! mounted into its container, which must not edit its own entry (say, add a volume).
+//! Written only under the sandbox's lock (`lock`), so no lock of its own; written aside then renamed
+//! over, so a reader never sees it half-written.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-
-use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use super::{PortMapping, Volume};
+use super::{PortMapping, Volume, ensure_valid_name};
 use crate::paths;
-use crate::file_lock::lock_file;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Sandbox {
-    /// What the user names it (`--name`, default a uuid); its network and folders are keyed by it.
-    /// `id` before names and container ids were separate.
-    #[serde(alias = "id")]
+    /// What the user names it (`--name`, default a uuid); its file, network and folders are keyed by it.
     pub(crate) name: String,
     /// Its container's id (`container create --name`): a uuid. The container belongs to the sandbox
     /// and can be recreated, under a new id if this one is taken.
-    #[serde(default)]
     pub(crate) container_id: String,
     pub(crate) agent: String,
     pub(crate) created: DateTime<Utc>,
@@ -32,72 +28,63 @@ pub(crate) struct Sandbox {
     pub(crate) workspace: PathBuf,
     pub(crate) read_only: bool,
     /// The agent's host config dir the sandbox uses (Claude: `CLAUDE_CONFIG_DIR` / `~/.claude`).
-    /// Empty for sandboxes made before it was kept.
-    #[serde(default)]
     pub(crate) config_home: PathBuf,
     /// Published on this Mac while it runs; read when a run starts.
-    #[serde(default)]
     pub(crate) ports: Vec<PortMapping>,
-    /// The user's mounts (`-v`), fixed when it was created; also when its container is recreated.
-    #[serde(default)]
+    /// The user's mounts (`-v`), built into its container.
     pub(crate) volumes: Vec<Volume>,
     /// Set by `run --rm` for the run in progress: removed when its agent exits by itself (a stop
     /// asked for keeps it). Kept here, not only in the daemon: a restarted daemon still knows.
-    #[serde(default)]
     pub(crate) remove_after_run: bool,
 }
 
 /// Sandbox `name`, if there is one.
 pub(crate) fn find(name: &str) -> Result<Option<Sandbox>> {
-    Ok(list()?.into_iter().find(|sandbox| sandbox.name == name))
-}
-
-pub(crate) fn list() -> Result<Vec<Sandbox>> {
-    read(&paths::registry_file()?)
-}
-
-/// Record `sandbox`, replacing any entry with the same name.
-pub(crate) fn add(sandbox: Sandbox) -> Result<()> {
-    let _lock = lock_file(&paths::registry_lock_file()?)?;
-    let path = paths::registry_file()?;
-    let mut sandboxes = read(&path)?;
-    sandboxes.retain(|existing| existing.name != sandbox.name);
-    sandboxes.push(sandbox);
-    write(&path, &sandboxes)
-}
-
-pub(crate) fn remove(name: &str) -> Result<()> {
-    let _lock = lock_file(&paths::registry_lock_file()?)?;
-    let path = paths::registry_file()?;
-    let mut sandboxes = read(&path)?;
-    sandboxes.retain(|existing| existing.name != name);
-    write(&path, &sandboxes)
-}
-
-fn read(path: &Path) -> Result<Vec<Sandbox>> {
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            let mut sandboxes: Vec<Sandbox> = serde_json::from_slice(&bytes)?;
-            // Recorded before container ids were separate: the container was named after the sandbox.
-            for sandbox in &mut sandboxes {
-                if sandbox.container_id.is_empty() {
-                    sandbox.container_id = sandbox.name.clone();
-                }
-            }
-            Ok(sandboxes)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+    match std::fs::read(entry_path(name)?) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).with_context(|| format!("sandbox {name}'s entry"))?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
 
-fn write(path: &Path, sandboxes: &[Sandbox]) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+/// Every sandbox, by name.
+pub(crate) fn list() -> Result<Vec<Sandbox>> {
+    let entries = match std::fs::read_dir(paths::registry_dir()?) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut sandboxes = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|extension| extension == "json") {
+            sandboxes.push(serde_json::from_slice(&std::fs::read(&path)?).with_context(|| format!("{}", path.display()))?);
+        }
     }
+    sandboxes.sort_by(|a: &Sandbox, b: &Sandbox| a.name.cmp(&b.name));
+    Ok(sandboxes)
+}
+
+/// Record `sandbox`, replacing its entry. Under its lock.
+pub(crate) fn add(sandbox: Sandbox) -> Result<()> {
+    let path = entry_path(&sandbox.name)?;
+    std::fs::create_dir_all(paths::registry_dir()?)?;
     // Written aside, then renamed over: a reader never sees it half-written.
     let staging = path.with_extension("json.writing");
-    std::fs::write(&staging, serde_json::to_vec_pretty(sandboxes)?)?;
+    std::fs::write(&staging, serde_json::to_vec_pretty(&sandbox)?)?;
     std::fs::rename(&staging, path)?;
     Ok(())
+}
+
+/// Remove sandbox `name`'s entry. Under its lock.
+pub(crate) fn remove(name: &str) -> Result<()> {
+    match std::fs::remove_file(entry_path(name)?) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+fn entry_path(name: &str) -> Result<PathBuf> {
+    ensure_valid_name(name)?;
+    Ok(paths::registry_dir()?.join(format!("{name}.json")))
 }

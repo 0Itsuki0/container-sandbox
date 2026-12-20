@@ -19,6 +19,7 @@ pub(super) struct SandboxLock {
 
 /// Wait for, then take, sandbox `name`'s lock.
 pub(super) fn acquire(name: &str) -> Result<SandboxLock> {
+    super::ensure_valid_name(name)?;
     lock_at(paths::sandbox_lock_file(name)?)
 }
 

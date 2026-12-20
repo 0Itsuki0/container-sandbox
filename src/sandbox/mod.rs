@@ -3,7 +3,7 @@
 //!
 //! - `sandbox_process`: `run`, `ls`, `stop`, `rm`, `prune`, `port`, as the CLI runs them
 //! - `setup`: creating a sandbox, recreating its container, its settings and scripts for a run
-//! - `registry`: `sandboxes.json`
+//! - `registry`: `registry/<name>.json`, one per sandbox
 //! - `lock`: one operation at a time per sandbox
 //! - `container`: Apple's `container` CLI
 //! - `mirror`: the read-only settings mirror
@@ -22,6 +22,17 @@ use std::str::FromStr;
 
 use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
+
+/// A sandbox's name is part of paths (its registry entry, folders, lock) and of its network's name:
+/// letters, digits, `.`, `_`, `-`, not starting with `.` (no `..`, no hidden files), at most 100.
+pub(crate) fn ensure_valid_name(name: &str) -> anyhow::Result<()> {
+    let valid_characters = name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    ensure!(
+        !name.is_empty() && name.len() <= 100 && valid_characters && !name.starts_with('.'),
+        "invalid sandbox name {name:?}: letters, digits, '.', '_', '-', not starting with '.'"
+    );
+    Ok(())
+}
 
 /// A sandbox's port published on this Mac: while it runs, the daemon relays connections to
 /// `host_ip:host_port` to `container_port` in its container. TCP only.
@@ -169,6 +180,16 @@ impl Volume {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_names_are_safe_in_paths() {
+        for valid in ["api", "my-app.v2_1", "e52d2ede-4d86-404c-9ae4-53da34183249"] {
+            assert!(ensure_valid_name(valid).is_ok(), "{valid}");
+        }
+        for invalid in ["", ".", "..", "../x", "a/b", ".hidden", "with space", "ü"] {
+            assert!(ensure_valid_name(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn parses_port_mappings_like_container_publish() -> anyhow::Result<()> {

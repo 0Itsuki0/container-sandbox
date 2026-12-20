@@ -431,13 +431,11 @@ fn ensure_target_is_free(target: &Path, workspace: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The settings of `sandbox`'s config home to share; none for one made before it was kept.
+/// The settings of `sandbox`'s config home to share.
 fn setting_mounts(sandbox: &Sandbox) -> Vec<Mount> {
     match agent::get(&sandbox.agent, None) {
-        Some(provider) if !sandbox.config_home.as_os_str().is_empty() => {
-            provider.setting_mounts(&sandbox.config_home, &sandbox.workspace)
-        }
-        _ => Vec::new(),
+        Some(provider) => provider.setting_mounts(&sandbox.config_home, &sandbox.workspace),
+        None => Vec::new(),
     }
 }
 
