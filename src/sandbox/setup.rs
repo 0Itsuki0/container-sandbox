@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use super::container::{ContainerState, container_image, container_states, network_name, run_container};
 use super::registry::{self, Sandbox};
-use super::{PortMapping, lock, mirror};
+use super::{PortMapping, Volume, lock, mirror};
 use crate::agent::{self, AgentProvider, Mount, Sharing, StartMode};
 use crate::egress::{PROXY_PORT, Subnet};
 use crate::paths;
@@ -78,6 +78,7 @@ pub(crate) fn prepare(
     provider: &dyn AgentProvider,
     detach_task: Option<&str>,
     ports: Option<&[PortMapping]>,
+    volumes: &[Volume],
     workspace: &Workspace,
     ca_pem: &str,
     services: &dyn HostServices,
@@ -99,9 +100,13 @@ pub(crate) fn prepare(
                 "sandbox {name} mounts its workspace {}",
                 if sandbox.read_only { "read-only (--ro)" } else { "read-write (no --ro)" }
             );
+            ensure!(
+                volumes.is_empty() || sandbox.volumes == volumes,
+                "sandbox {name}'s volumes are fixed when it's created: run it without -v, or rm it first"
+            );
             (sandbox, false)
         }
-        None => match create(&name, agent, provider, workspace, ca_pem, services) {
+        None => match create(&name, agent, provider, volumes, workspace, ca_pem, services) {
             Ok(sandbox) => (sandbox, true),
             // Nothing of it was recorded: neither is its lock.
             Err(error) => {
@@ -154,8 +159,9 @@ pub(crate) fn prepare(
     let bin = bin_dir_in_container();
     let dir = paths::sandbox_dir(&name)?;
     std::fs::write(dir.join(AGENT_SCRIPT), provider.startup_script(&mode, &sandbox.session_id))?;
+    let volume_ownership: String = sandbox.volumes.iter().filter_map(Volume::ownership_line).collect();
     let start_script = format!(
-        "export PATH={bin}:$PATH\n{}{}{}",
+        "export PATH={bin}:$PATH\n{volume_ownership}{}{}{}",
         services.start_script_lines(gateway, &bin),
         config_dir_link_lines(provider.config_dir_in_container()),
         services.run_agent_lines(&format!("{CONTAINER_MOUNT_DIR}/{AGENT_SCRIPT}"))
@@ -216,6 +222,7 @@ fn create(
     name: &str,
     agent: &str,
     provider: &dyn AgentProvider,
+    volumes: &[Volume],
     workspace: &Workspace,
     ca_pem: &str,
     services: &dyn HostServices,
@@ -232,7 +239,11 @@ fn create(
         read_only: workspace.read_only,
         config_home: workspace.config_home.clone(),
         ports: Vec::new(),
+        volumes: volumes.to_vec(),
     };
+    for volume in volumes {
+        ensure_target_is_free(&volume.target, &workspace.path)?;
+    }
     let created = (|| {
         write_ca_and_helpers(name, ca_pem, services)?;
         std::fs::create_dir_all(paths::read_only_mirror_dir(name)?)?;
@@ -296,14 +307,7 @@ fn create_container(sandbox: &Sandbox, image: &str, services: &dyn HostServices)
     repoint_mount_sources(name, &read_write)?;
     let config = agent_config_dir(sandbox)?;
     std::fs::create_dir_all(&config)?;
-    let mount = format!("{}:{CONTAINER_MOUNT_DIR}", paths::sandbox_dir(name)?.display());
     let path = sandbox.workspace.display().to_string();
-    // `--mount` separates its fields with commas.
-    ensure!(!path.contains(','), "workspace path can't contain a comma: {path}");
-    let mut workspace_mount = format!("type=virtiofs,source={path},target={path}");
-    if sandbox.read_only {
-        workspace_mount.push_str(",readonly");
-    }
     let proxy = format!("http://{gateway}:{PROXY_PORT}");
     let env = [
         format!("HTTPS_PROXY={proxy}"),
@@ -315,26 +319,30 @@ fn create_container(sandbox: &Sandbox, image: &str, services: &dyn HostServices)
     let env = [env.to_vec(), services.container_env(gateway, &bin_dir_in_container())].concat();
     let start = format!("{CONTAINER_MOUNT_DIR}/{START_SCRIPT}");
     let mut args = vec!["create", "-t", "-i", "--name", &sandbox.container_id, "--network", &network];
-    args.extend(["--cap-drop", "NET_RAW", "-v", &mount]);
-    args.extend(["--mount", &workspace_mount, "-w", &path]);
-    // The sandbox's own config folder, which the agent's config dir links to (`start.sh`), and
-    // the shared settings the daemon links into it.
-    // Read-only settings: one mirror folder.
-    // Read-write settings: each through its mount source, repointed before each start.
-    let mut volumes = vec![
-        format!("{}:{CONTAINER_CONFIG_DIR}", config.display()),
-        format!("{}:{CONTAINER_READ_ONLY_SETTINGS_DIR}:ro", paths::read_only_mirror_dir(name)?.display()),
+    args.extend(["--cap-drop", "NET_RAW", "-w", &path]);
+    // Ours: folders, so explicitly `virtiofs`.
+    // - the sandbox's folder (scripts, helpers, CA)
+    // - the workspace, at the same path
+    // - its own config folder, which the agent's config dir links to (`start.sh`), and the shared
+    //   settings the daemon links into it: the read-only mirror, and each read-write setting through
+    //   its mount source, repointed before each start
+    let mut ours = vec![
+        folder_mount(&paths::sandbox_dir(name)?, Path::new(CONTAINER_MOUNT_DIR), false)?,
+        folder_mount(&sandbox.workspace, &sandbox.workspace, sandbox.read_only)?,
+        folder_mount(&config, Path::new(CONTAINER_CONFIG_DIR), false)?,
+        folder_mount(&paths::read_only_mirror_dir(name)?, Path::new(CONTAINER_READ_ONLY_SETTINGS_DIR), true)?,
     ];
     for mount in &read_write {
         let source = mount_source_path(name, &mount.in_config_dir)?;
         let target = Path::new(CONTAINER_READ_WRITE_SETTINGS_DIR).join(&mount.in_config_dir);
-        volumes.push(format!("{}:{}", source.display(), target.display()));
+        ours.push(folder_mount(&source, &target, false)?);
     }
-    for volume in &volumes {
-        // `-v` separates its fields with colons.
-        ensure!(volume.matches(':').count() <= 2, "path can't contain a colon: {volume}");
+    for mount in &ours {
+        args.extend(["--mount", mount]);
     }
-    for volume in &volumes {
+    // The user's: `-v`, which infers the type (a file, a folder, a named volume).
+    let theirs: Vec<String> = sandbox.volumes.iter().map(Volume::container_argument).collect();
+    for volume in &theirs {
         args.extend(["-v", volume]);
     }
     for variable in &env {
@@ -342,6 +350,27 @@ fn create_container(sandbox: &Sandbox, image: &str, services: &dyn HostServices)
     }
     args.extend(["--entrypoint", "sh", image, &start]);
     run_container(&args)?;
+    Ok(())
+}
+
+/// A `--mount` of folder `source` at `target`.
+fn folder_mount(source: &Path, target: &Path, read_only: bool) -> Result<String> {
+    let (source, target) = (source.display().to_string(), target.display().to_string());
+    // `--mount` separates its fields with commas.
+    ensure!(!source.contains(','), "path can't contain a comma: {source}");
+    let mode = if read_only { ",readonly" } else { "" };
+    Ok(format!("type=virtiofs,source={source},target={target}{mode}"))
+}
+
+/// Refuse a target the sandbox uses itself: its own mounts, or the workspace (either inside the other).
+fn ensure_target_is_free(target: &Path, workspace: &Path) -> Result<()> {
+    let ours = target.to_str().is_some_and(|target| target.starts_with("/mnt/container-sandbox"));
+    let overlaps = target.starts_with(workspace) || workspace.starts_with(target);
+    ensure!(
+        !ours && !overlaps,
+        "volume target {} is used by the sandbox itself (its mounts under /mnt, or the workspace)",
+        target.display()
+    );
     Ok(())
 }
 

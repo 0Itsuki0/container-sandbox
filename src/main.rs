@@ -17,8 +17,8 @@ fn main() -> Result<()> {
             DaemonCommand::Logs => print!("{}", std::fs::read_to_string(daemon::log_path()?).unwrap_or_default()),
             DaemonCommand::Run => daemon::run()?,
         },
-        Command::Run { agent, name, detach, notify, publish, ro } => {
-            sandbox_process::run(agent, name, detach, notify, publish, ro)?
+        Command::Run { agent, name, detach, notify, publish, volume, ro } => {
+            sandbox_process::run(agent, name, detach, notify, publish, volume, ro)?
         }
         Command::Port { command } => match command {
             PortCommand::Set { name, ports } => sandbox_process::set_ports(&name, &ports)?,

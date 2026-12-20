@@ -78,15 +78,18 @@ fn handle_file_request(stream: &mut TcpStream, sandbox_name: &str) -> Result<()>
     }
     let request = read_request(stream, MAX_REQUEST_BYTES)?;
     let prompt = serde_json::from_slice::<HookEvent>(&request.body)?.prompt;
-    let workspace = registry::list()?
-        .into_iter()
-        .find(|sandbox| sandbox.name == sandbox_name)
-        .map(|sandbox| sandbox.workspace)
-        .context("sandbox not in the registry")?;
-    // Inside the workspace, the container has them.
+    let sandbox = registry::find(sandbox_name)?.context("sandbox not in the registry")?;
+    // Inside the workspace, or a volume mounted at its own path, the container has them.
+    let mounted_at_same_path: Vec<&Path> = std::iter::once(sandbox.workspace.as_path())
+        .chain(sandbox.volumes.iter().filter_map(|volume| volume.host_path_at_same_path()))
+        .collect();
     let paths: Vec<PathBuf> = mac_paths_in(&prompt)
         .into_iter()
-        .filter(|path| !path.starts_with(&workspace))
+        // Compared as the real paths: `/tmp/…` is `/private/tmp/…` on macOS.
+        .filter(|path| {
+            let real = path.canonicalize().unwrap_or_else(|_| path.clone());
+            !mounted_at_same_path.iter().any(|mounted| real.starts_with(mounted))
+        })
         .collect();
     if paths.is_empty() || !ask_user_permission(sandbox_name, &paths)? {
         respond(stream, "200 OK", "application/x-tar", b"");

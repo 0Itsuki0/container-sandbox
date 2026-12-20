@@ -15,7 +15,7 @@ use super::container::{
 };
 use super::lock;
 use super::registry::{self, Sandbox};
-use super::PortMapping;
+use super::{PortMapping, Volume};
 use crate::daemon::{self, DaemonRequest, DaemonResponse};
 use crate::egress::Egress;
 use crate::{agent, paths};
@@ -28,6 +28,7 @@ pub fn run(
     detach_task: Option<String>,
     notify_on_exit: bool,
     publish: Vec<PortMapping>,
+    volumes: Vec<Volume>,
     read_only: bool,
 ) -> Result<()> {
     if notify_on_exit && detach_task.is_none() {
@@ -51,6 +52,7 @@ pub fn run(
         notify_on_exit: notify_on_exit && detach_task.is_some(),
         // Given: they replace the sandbox's ports; not given: its own are kept.
         ports: (!publish.is_empty()).then_some(publish),
+        volumes: volumes.into_iter().map(Volume::resolved).collect::<Result<_>>()?,
         workspace,
         read_only,
         config_home,

@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use super::PortMapping;
+use super::{PortMapping, Volume};
 use crate::paths;
 use crate::file_lock::lock_file;
 
@@ -38,6 +38,9 @@ pub(crate) struct Sandbox {
     /// Published on this Mac while it runs; read when a run starts.
     #[serde(default)]
     pub(crate) ports: Vec<PortMapping>,
+    /// The user's mounts (`-v`), fixed when it was created; also when its container is recreated.
+    #[serde(default)]
+    pub(crate) volumes: Vec<Volume>,
 }
 
 /// Sandbox `name`, if there is one.

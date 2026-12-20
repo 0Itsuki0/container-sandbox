@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use clap::builder::PossibleValuesParser;
 use container_sandbox::agent;
-use container_sandbox::sandbox::PortMapping;
+use container_sandbox::sandbox::{PortMapping, Volume};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -63,6 +63,11 @@ pub(crate) enum Command {
         /// sandbox's ports; without it, they're kept
         #[arg(short, long, value_name = "PORTS")]
         publish: Vec<PortMapping>,
+        /// Mount a host path or a named volume: HOST[:TARGET][:ro] (target: the same path) or
+        /// NAME:TARGET[:ro]. Fixed when the sandbox is created. A mounted file stops following edits
+        /// saved by renaming
+        #[arg(short, long, value_name = "VOLUME")]
+        volume: Vec<Volume>,
         /// Mount the workspace read-only (fixed when the sandbox is created)
         #[arg(short, long)]
         ro: bool,

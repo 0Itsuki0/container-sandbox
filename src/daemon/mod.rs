@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::sandbox::PortMapping;
+use crate::sandbox::{PortMapping, Volume};
 
 pub use daemon_process::{
     DaemonStatus, Session, close_session, connect_to_daemon, daemon_status, log_path, open_session,
@@ -38,6 +38,9 @@ pub enum DaemonRequest {
         notify_on_exit: bool,
         /// Replaces the sandbox's published ports; `None` keeps them.
         ports: Option<Vec<PortMapping>>,
+        /// The user's mounts, resolved. For a new sandbox; an existing one must have the same, or none
+        /// given.
+        volumes: Vec<Volume>,
         workspace: PathBuf,
         read_only: bool,
         config_home: PathBuf,
