@@ -101,10 +101,10 @@ pub(crate) enum DaemonCommand {
     /// Stop the daemon and the running sandboxes
     #[command(long_about = "Stop the daemon, and the running sandboxes first: they can't work without it.\n\n\
         Their state is kept; run them again to continue. The next command starts the daemon again.\n\n\
-        While a sandbox is working on a detached task, nothing is stopped: that would lose the task. \
-        --force stops it too.")]
+        While a sandbox is running, nothing is stopped: that would lose its work in progress. \
+        --force stops it.")]
     Stop {
-        /// Also stop sandboxes working on a detached task, losing the task
+        /// Stop running sandboxes too, losing their work in progress
         #[arg(long)]
         force: bool,
     },

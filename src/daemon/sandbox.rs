@@ -124,7 +124,10 @@ impl Sandboxes {
         let _operation = self.operation.lock().unwrap();
         self.reconcile()?;
         let id = name.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let mut sandbox = match registry::list()?.into_iter().find(|sandbox| sandbox.id == id) {
+        // A fresh provider each run: this run's API key, or the OAuth one from Keychain.
+        let provider =
+            agent::get(agent, api_key).with_context(|| format!("unsupported agent: {agent}"))?;
+        let (mut sandbox, created) = match registry::list()?.into_iter().find(|sandbox| sandbox.id == id) {
             Some(sandbox) => {
                 ensure!(
                     sandbox.agent == agent,
@@ -143,61 +146,38 @@ impl Sandboxes {
                     "sandbox {id} mounts its workspace {}",
                     if sandbox.read_only { "read-only (--ro)" } else { "read-write (no --ro)" }
                 );
-                sandbox
+                (sandbox, false)
             }
-            None => self.create(&id, agent, workspace)?,
+            None => (self.create(&id, agent, provider.as_ref(), workspace)?, true),
         };
         if sandbox.config_home != workspace.config_home {
-            // The CLI chose to switch: the last session lives under the old home.
+            // The CLI chose to switch: the last session lives under the old home, so it isn't
+            // found under the new one, and a new session starts.
             sandbox.config_home = workspace.config_home.clone();
-            sandbox.session_id = None;
             registry::add(sandbox.clone())?;
             // The old home's settings must not linger in the mirror.
             let _ = std::fs::remove_dir_all(paths::read_only_mirror_dir(&id)?);
         }
-        // A fresh provider each run: this run's API key, or the OAuth one from Keychain.
-        let provider = self.add_route(&id, agent, api_key)?;
+        self.add_route(&id, provider.clone())?;
         let running = container_states()?.get(&id).is_some_and(|state| *state == ContainerState::Running);
 
         if detach.is_some() {
             ensure!(!running, "sandbox {id} is running");
         }
-        // An attached run resumes the sandbox's last session, whatever mode it ran in, if it's
-        // there to resume (a task that failed early wrote none; it may have been deleted).
-        let resumable = sandbox.session_id.clone().filter(|session_id| {
-            provider.session_exists(
-                &workspace.config_home,
-                &workspace.path,
-                session_id,
-            )
-        });
-        // Every new session gets a known id, kept as the sandbox's last session.
-        // A running sandbox keeps its mode: its start already happened (an attached run asks
-        // to stop it first, then prepares again).
-        if !running && sandbox.detached != detach.is_some() {
-            sandbox.detached = detach.is_some();
+        // A run resumes the sandbox's last session, attached or detached, whatever mode that ran
+        // in, if it's there to resume (a task that failed early wrote none; it may have been deleted).
+        // Otherwise a new one, with a known id kept as the sandbox's last session. Created by this
+        // run: its id is already new (`create` asked this provider for it).
+        if !created
+            && !provider.session_exists(&workspace.config_home, &workspace.path, &sandbox.session_id)
+        {
+            sandbox.session_id = provider.new_session_id();
             registry::add(sandbox.clone())?;
         }
-        let session_id = match (&resumable, detach) {
-            (Some(session_id), None) => session_id.clone(),
-            _ => {
-                let session_id = uuid::Uuid::new_v4().to_string();
-                sandbox.session_id = Some(session_id.clone());
-                registry::add(sandbox.clone())?;
-                session_id
-            }
-        };
+        let session_id = &sandbox.session_id;
         let mode = match detach {
-            Some(prompt) => StartMode::Detached {
-                prompt,
-                session_id: &session_id,
-            },
-            None if resumable.is_some() => StartMode::Resume {
-                session_id: &session_id,
-            },
-            None => StartMode::Interactive {
-                session_id: &session_id,
-            },
+            Some(prompt) => StartMode::Detached { prompt },
+            None => StartMode::Interactive,
         };
         let (read_only, read_write): (Vec<Mount>, Vec<Mount>) =
             setting_mounts(&sandbox).into_iter().partition(|mount| mount.read_only);
@@ -209,7 +189,7 @@ impl Sandboxes {
             clipboard_setup(gateway),
             host_paths_setup(gateway),
             read_only_setting_symlink_lines(&read_only),
-            provider.startup_script(&mode)
+            provider.startup_script(&mode, session_id)
         );
         std::fs::write(paths::sandbox_dir(&id)?.join("start.sh"), script)?;
         Ok((id, running))
@@ -224,7 +204,7 @@ impl Sandboxes {
     }
 
     /// Stop every running sandbox. Their state is kept; the next `run` resumes them.
-    /// Refused, stopping nothing, while one runs a detached task, unless `force`.
+    /// Refused, stopping nothing, while one is running, unless `force`.
     pub(super) fn stop_all(&self, force: bool) -> Result<()> {
         let _operation = self.operation.lock().unwrap();
         let states = container_states()?;
@@ -232,15 +212,11 @@ impl Sandboxes {
             .into_iter()
             .filter(|sandbox| states.get(&sandbox.id).is_some_and(|state| *state == ContainerState::Running))
             .collect();
-        let detached: Vec<&str> = running
-            .iter()
-            .filter(|sandbox| sandbox.detached)
-            .map(|sandbox| sandbox.id.as_str())
-            .collect();
-        if !force && !detached.is_empty() {
+        if !force && !running.is_empty() {
+            let ids: Vec<&str> = running.iter().map(|sandbox| sandbox.id.as_str()).collect();
             bail!(
-                "running a detached task: {}. Nothing stopped; --force stops them too, losing their tasks",
-                detached.join(", ")
+                "running: {}. Nothing stopped; --force stops them, losing their work in progress",
+                ids.join(", ")
             );
         }
         for sandbox in &running {
@@ -306,9 +282,13 @@ impl Sandboxes {
     }
 
     /// Network, files, container, registry entry. Undone if any step fails.
-    fn create(&self, id: &str, agent: &str, workspace: &Workspace) -> Result<Sandbox> {
-        let provider =
-            agent::get(agent, None).with_context(|| format!("unsupported agent: {agent}"))?;
+    fn create(
+        &self,
+        id: &str,
+        agent: &str,
+        provider: &dyn agent::AgentProvider,
+        workspace: &Workspace,
+    ) -> Result<Sandbox> {
         let image = provider.image();
         let network = network_name(id);
         run_container(&["network", "create", "--internal", &network])?;
@@ -320,12 +300,10 @@ impl Sandboxes {
                 agent: agent.to_owned(),
                 image: image.to_owned(),
                 created: chrono::Utc::now(),
-                session_id: None,
+                session_id: provider.new_session_id(),
                 workspace: workspace.path.clone(),
                 read_only: workspace.read_only,
                 config_home: workspace.config_home.clone(),
-                // Set by the run that follows.
-                detached: false,
             };
             std::fs::create_dir_all(paths::read_only_mirror_dir(id)?)?;
             let read_write: Vec<Mount> =
@@ -345,19 +323,11 @@ impl Sandboxes {
         created
     }
 
-    /// Give `id` a proxy route with a new provider holding `api_key`, or Keychain's OAuth.
-    fn add_route(
-        &self,
-        id: &str,
-        agent: &str,
-        api_key: Option<&str>,
-    ) -> Result<Arc<dyn agent::AgentProvider>> {
-        let provider = agent::get(agent, api_key)
-            .with_context(|| format!("unsupported agent: {agent}"))?;
+    /// Give `id` a proxy route through `provider`: its credential is this run's.
+    fn add_route(&self, id: &str, provider: Arc<dyn agent::AgentProvider>) -> Result<()> {
         let (subnet, _) = network_subnet_and_gateway(&network_name(id))?;
         self.egress.remove(id);
-        self.egress.add(id, subnet, vec![provider.clone()])?;
-        Ok(provider)
+        self.egress.add(id, subnet, vec![provider])
     }
 
     /// Drop every registry entry whose container is gone (e.g. `container rm` by hand).

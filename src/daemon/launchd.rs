@@ -8,6 +8,8 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::ptr;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 
@@ -17,6 +19,8 @@ use crate::paths;
 const LABEL: &str = "itsuki.enjoy.container-sandbox";
 /// The socket's name in the job's plist.
 const SOCKET: &str = "Listeners";
+/// How long a fresh job may take to create its socket.
+const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 
 unsafe extern "C" {
     /// POSIX `getuid(2)`: the launchd domain is per user.
@@ -47,17 +51,23 @@ pub(super) fn pid() -> Result<Option<u32>> {
         .find_map(|line| line.trim().strip_prefix("pid = ")?.parse().ok()))
 }
 
-/// Write the plist and bootstrap the job, unless it's already registered as this binary.
+/// Write the plist and bootstrap the job, unless it's already registered as this binary with its
+/// socket in place. Returns once the socket exists.
 pub(super) fn register_job() -> Result<()> {
     let plist_path = plist_path()?;
     let plist = plist()?;
+    let socket = paths::daemon_socket()?;
     let target = target();
     let registered = launchctl(&["print", &target]).is_ok();
-    if registered && std::fs::read_to_string(&plist_path).is_ok_and(|current| current == plist) {
+    if registered
+        && std::fs::read_to_string(&plist_path).is_ok_and(|current| current == plist)
+        && socket.exists()
+    {
         return Ok(());
     }
     if registered {
         // Another binary (another build path): replace it, or its daemon would answer this CLI.
+        // Or its socket is gone (e.g. the app dir deleted): launchd creates it only when loading the job.
         launchctl(&["bootout", &target])?;
     }
     std::fs::create_dir_all(paths::app_dir()?)?;
@@ -66,9 +76,16 @@ pub(super) fn register_job() -> Result<()> {
     }
     std::fs::write(&plist_path, plist)?;
     // Left by a daemon from before launchd owned it: launchd creates the socket itself.
-    let _ = std::fs::remove_file(paths::daemon_socket()?);
+    let _ = std::fs::remove_file(&socket);
     let domain = format!("gui/{}", unsafe { getuid() });
-    launchctl(&["bootstrap", &domain, &plist_path.display().to_string()])
+    launchctl(&["bootstrap", &domain, &plist_path.display().to_string()])?;
+    // Not there yet when `bootstrap` returns (tested: the first connection failed).
+    let started = Instant::now();
+    while !socket.exists() {
+        ensure!(started.elapsed() < SOCKET_TIMEOUT, "launchd didn't create {}", socket.display());
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
 }
 
 /// `~/Library/LaunchAgents/<label>.plist`.

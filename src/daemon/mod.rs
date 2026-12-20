@@ -56,7 +56,7 @@ pub enum DaemonRequest {
     },
     Stop { id: String },
     /// Stop every running sandbox: before the daemon stops, as they can't work without it.
-    /// Refused while one runs a detached task, unless `force`: that would lose the task.
+    /// Refused while one is running, unless `force`: that would lose its work in progress.
     StopAll { force: bool },
     Rm { id: String },
     /// `rm` every stopped sandbox.

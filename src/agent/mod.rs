@@ -8,16 +8,15 @@ use std::sync::Arc;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::egress::{Claude, ServiceAuth};
+use crate::egress::ServiceAuth;
+use claude::Claude;
 
-/// How the agent starts. Follows how its container is started.
+/// How the agent runs. Follows how its container is started.
 pub enum StartMode<'a> {
-    /// Container attached, no session to resume: a new session, as `session_id`.
-    Interactive { session_id: &'a str },
-    /// Container attached: continue the sandbox's last session, `session_id`.
-    Resume { session_id: &'a str },
-    /// Container detached: work `prompt` as `session_id`, then exit.
-    Detached { prompt: &'a str, session_id: &'a str },
+    /// Container attached: someone works with it.
+    Interactive,
+    /// Container detached: work `prompt`, then exit.
+    Detached { prompt: &'a str },
 }
 
 /// A host path mounted into the agent's container.
@@ -35,8 +34,13 @@ pub trait AgentProvider: ServiceAuth {
     /// The image the agent's container runs.
     fn image(&self) -> &'static str;
 
-    /// The container's shell script: put the agent in its credential's auth mode, then exec it in `mode`.
-    fn startup_script(&self, mode: &StartMode) -> String;
+    /// An id for a new session, in the agent's format. Marks this run as starting it: without a
+    /// call, `startup_script` resumes the session it's given.
+    fn new_session_id(&self) -> String;
+
+    /// The container's shell script: put the agent in its credential's auth mode, then exec it in
+    /// `mode`, in session `session_id` (new, if from `new_session_id`, else resumed).
+    fn startup_script(&self, mode: &StartMode, session_id: &str) -> String;
 
     /// The agent's config dir on the host, from this process's environment.
     /// Called by the CLI, so the current command's environment decides.

@@ -17,8 +17,8 @@ pub(crate) struct Sandbox {
     pub(crate) agent: String,
     pub(crate) image: String,
     pub(crate) created: DateTime<Utc>,
-    /// The last detached run's session, resumed by the next attached run.
-    pub(crate) session_id: Option<String>,
+    /// The sandbox's last session, resumed by its next run.
+    pub(crate) session_id: String,
     /// The host directory mounted at the same path in the container.
     pub(crate) workspace: PathBuf,
     pub(crate) read_only: bool,
@@ -26,9 +26,6 @@ pub(crate) struct Sandbox {
     /// Empty for sandboxes made before it was kept.
     #[serde(default)]
     pub(crate) config_home: PathBuf,
-    /// Its last start was `--detach`: while running, it's working on a detached task.
-    #[serde(default)]
-    pub(crate) detached: bool,
 }
 
 pub(crate) fn list() -> Result<Vec<Sandbox>> {

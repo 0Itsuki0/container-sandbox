@@ -48,7 +48,7 @@ pub fn start_daemon() -> Result<()> {
 /// Stop the running daemon, and its running sandboxes first: they can't work without it
 /// (a restarted daemon has a new CA, and no routes or credentials for them).
 /// The next command starts the daemon again.
-/// A sandbox running a detached task refuses it (nothing stopped) unless `force`: it would lose the task.
+/// A running sandbox refuses it (nothing stopped) unless `force`: it would lose its work in progress.
 pub fn stop_daemon(force: bool) -> Result<()> {
     if launchd::pid()?.is_none() {
         return Ok(());

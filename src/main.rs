@@ -93,7 +93,7 @@ fn run(agent: String, name: Option<String>, detach: Option<String>, read_only: b
     // `container` can't attach to a running container: stop it, then resume attached.
     let mut session = session;
     if running {
-        print!("{id} is running a detached task. Stop it and resume attached? [y/N] ");
+        print!("{id} is running. Stop it and resume here? [y/N] ");
         std::io::stdout().flush()?;
         let mut answer = String::new();
         std::io::stdin().read_line(&mut answer)?;
