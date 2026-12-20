@@ -15,6 +15,7 @@ use super::container::{
 };
 use super::lock;
 use super::registry::{self, Sandbox};
+use super::PortMapping;
 use crate::daemon::{self, DaemonRequest, DaemonResponse};
 use crate::egress::Egress;
 use crate::{agent, paths};
@@ -26,6 +27,7 @@ pub fn run(
     name: Option<String>,
     detach_task: Option<String>,
     notify_on_exit: bool,
+    publish: Vec<PortMapping>,
     read_only: bool,
 ) -> Result<()> {
     if notify_on_exit && detach_task.is_none() {
@@ -47,6 +49,8 @@ pub fn run(
         api_key,
         detach_task: detach_task.clone(),
         notify_on_exit: notify_on_exit && detach_task.is_some(),
+        // Given: they replace the sandbox's ports; not given: its own are kept.
+        ports: (!publish.is_empty()).then_some(publish),
         workspace,
         read_only,
         config_home,
@@ -101,25 +105,45 @@ pub fn run(
 /// Every sandbox, running or stopped, read from the registry and `container`: no daemon.
 pub fn ls() -> Result<()> {
     println!(
-        "{:<38} {:<8} {:<9} {:<38} {:<17} {:<6} WORKSPACE",
-        "NAME", "AGENT", "STATUS", "SESSION", "CREATED", "ACCESS"
+        "{:<38} {:<8} {:<9} {:<38} {:<17} {:<6} {:<24} WORKSPACE",
+        "NAME", "AGENT", "STATUS", "SESSION", "CREATED", "ACCESS", "PORTS"
     );
     let states = container_states()?;
     for sandbox in registry::list()? {
         // No container: stopped; the next `run` creates it.
         let state = states.get(&sandbox.container_id).copied().unwrap_or(ContainerState::Stopped);
+        let ports: Vec<String> = sandbox.ports.iter().map(PortMapping::to_string).collect();
         println!(
-            "{:<38} {:<8} {:<9} {:<38} {:<17} {:<6} {}",
+            "{:<38} {:<8} {:<9} {:<38} {:<17} {:<6} {:<24} {}",
             sandbox.name,
             sandbox.agent,
             state.to_string(),
             sandbox.session_id,
             sandbox.created.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string(),
             if sandbox.read_only { "ro" } else { "rw" },
+            ports.join(", "),
             sandbox.workspace.display()
         );
     }
     Ok(())
+}
+
+/// Replace sandbox `name`'s published ports. Read when a run starts: a running sandbox gets them
+/// from its next start.
+pub fn set_ports(name: &str, ports: &[PortMapping]) -> Result<()> {
+    let _sandbox_lock = lock::acquire(name)?;
+    let mut sandbox = registry::find(name)?.ok_or_else(|| anyhow!("no sandbox {name}"))?;
+    sandbox.ports = ports.to_vec();
+    registry::add(sandbox.clone())?;
+    if container_states()?.get(&sandbox.container_id) == Some(&ContainerState::Running) {
+        eprintln!("note: {name} is running; its ports change from its next start");
+    }
+    Ok(())
+}
+
+/// Remove sandbox `name`'s published ports, from its next start.
+pub fn clear_ports(name: &str) -> Result<()> {
+    set_ports(name, &[])
 }
 
 /// Stop sandbox `name`'s container, if it runs. Its state is kept; the next `run` resumes it.

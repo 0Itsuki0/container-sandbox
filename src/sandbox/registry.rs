@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use super::PortMapping;
 use crate::paths;
 use crate::file_lock::lock_file;
 
@@ -34,6 +35,9 @@ pub(crate) struct Sandbox {
     /// Empty for sandboxes made before it was kept.
     #[serde(default)]
     pub(crate) config_home: PathBuf,
+    /// Published on this Mac while it runs; read when a run starts.
+    #[serde(default)]
+    pub(crate) ports: Vec<PortMapping>,
 }
 
 /// Sandbox `name`, if there is one.

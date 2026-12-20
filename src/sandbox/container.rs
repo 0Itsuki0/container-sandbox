@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::net::Ipv4Addr;
 use std::process::{Child, Command, ExitStatus, Stdio};
 
 use anyhow::{Context, Result, bail};
@@ -59,6 +60,32 @@ pub(super) fn container_image(id: &str) -> Result<Option<String>> {
     };
     let containers: Vec<Container> = serde_json::from_str(&output)?;
     Ok(containers.into_iter().next().map(|container| container.configuration.image.reference))
+}
+
+/// Running container `id`'s IPv4 address on its network.
+pub(crate) fn container_ipv4(id: &str) -> Result<Ipv4Addr> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Network {
+        ipv4_address: String,
+    }
+    #[derive(Deserialize)]
+    struct Status {
+        networks: Vec<Network>,
+    }
+    #[derive(Deserialize)]
+    struct Container {
+        status: Status,
+    }
+    let containers: Vec<Container> = serde_json::from_str(&run_container(&["inspect", id])?)?;
+    let address = containers
+        .into_iter()
+        .next()
+        .and_then(|container| container.status.networks.into_iter().next())
+        .with_context(|| format!("container {id} has no network address"))?
+        .ipv4_address;
+    // `a.b.c.d/n`.
+    Ok(address.split('/').next().unwrap_or_default().parse()?)
 }
 
 /// Every container's state, by id.

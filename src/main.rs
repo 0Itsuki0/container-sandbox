@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::Parser;
-use command::{Command, DaemonCommand};
+use command::{Command, DaemonCommand, PortCommand};
 use container_sandbox::daemon;
 use container_sandbox::sandbox::sandbox_process;
 
@@ -17,9 +17,13 @@ fn main() -> Result<()> {
             DaemonCommand::Logs => print!("{}", std::fs::read_to_string(daemon::log_path()?).unwrap_or_default()),
             DaemonCommand::Run => daemon::run()?,
         },
-        Command::Run { agent, name, detach, notify, ro } => {
-            sandbox_process::run(agent, name, detach, notify, ro)?
+        Command::Run { agent, name, detach, notify, publish, ro } => {
+            sandbox_process::run(agent, name, detach, notify, publish, ro)?
         }
+        Command::Port { command } => match command {
+            PortCommand::Set { name, ports } => sandbox_process::set_ports(&name, &ports)?,
+            PortCommand::Clear { name } => sandbox_process::clear_ports(&name)?,
+        },
         Command::Stop { name } => sandbox_process::stop(&name)?,
         Command::Rm { names, all, force } => {
             let names = if all { sandbox_process::all_sandbox_names()? } else { names };

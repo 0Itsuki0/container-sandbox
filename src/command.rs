@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use clap::builder::PossibleValuesParser;
 use container_sandbox::agent;
+use container_sandbox::sandbox::PortMapping;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -58,6 +59,10 @@ pub(crate) enum Command {
         /// With --detach: show a notification when the task ends
         #[arg(long)]
         notify: bool,
+        /// Publish a port: [HOST_IP:]HOST_PORT:CONTAINER_PORT (host IP: 0.0.0.0). Replaces the
+        /// sandbox's ports; without it, they're kept
+        #[arg(short, long, value_name = "PORTS")]
+        publish: Vec<PortMapping>,
         /// Mount the workspace read-only (fixed when the sandbox is created)
         #[arg(short, long)]
         ro: bool,
@@ -100,12 +105,40 @@ pub(crate) enum Command {
     Prune,
     /// List sandboxes
     Ls,
+    /// Set or clear a sandbox's published ports
+    #[command(
+        long_about = "Set or clear a sandbox's published ports: [HOST_IP:]HOST_PORT:CONTAINER_PORT, the \
+            host IP 0.0.0.0 unless given.\n\n\
+            Ports are published while the sandbox runs, from its next start.",
+        after_help = "Examples:\n  container-sandbox port set api 8080:3000\n  container-sandbox port clear api"
+    )]
+    Port {
+        #[command(subcommand)]
+        command: PortCommand,
+    },
     /// Manage the daemon
     #[command(long_about = "Manage the sandbox daemon.\n\n\
         The other commands start it automatically when they need it; it exits when idle.")]
     Daemon {
         #[command(subcommand)]
         command: DaemonCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum PortCommand {
+    /// Replace a sandbox's published ports
+    Set {
+        /// The sandbox's name, as shown by ls
+        name: String,
+        /// [HOST_IP:]HOST_PORT:CONTAINER_PORT
+        #[arg(required = true, value_name = "PORTS")]
+        ports: Vec<PortMapping>,
+    },
+    /// Remove a sandbox's published ports
+    Clear {
+        /// The sandbox's name, as shown by ls
+        name: String,
     },
 }
 

@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use super::container::{ContainerState, container_image, container_states, network_name, run_container};
 use super::registry::{self, Sandbox};
-use super::{lock, mirror};
+use super::{PortMapping, lock, mirror};
 use crate::agent::{self, AgentProvider, Mount, Sharing, StartMode};
 use crate::egress::{PROXY_PORT, Subnet};
 use crate::paths;
@@ -66,6 +66,8 @@ pub(crate) struct Prepared {
     pub(crate) running: bool,
     /// Its network's subnet, for its proxy route.
     pub(crate) subnet: Subnet,
+    /// Its published ports, for this run.
+    pub(crate) ports: Vec<PortMapping>,
 }
 
 /// Create sandbox `name` (or a new uuid) if missing, its container if missing, and write its
@@ -75,6 +77,7 @@ pub(crate) fn prepare(
     agent: &str,
     provider: &dyn AgentProvider,
     detach_task: Option<&str>,
+    ports: Option<&[PortMapping]>,
     workspace: &Workspace,
     ca_pem: &str,
     services: &dyn HostServices,
@@ -115,6 +118,13 @@ pub(crate) fn prepare(
         // The old home's settings must not linger in the mirror.
         let _ = std::fs::remove_dir_all(paths::read_only_mirror_dir(&name)?);
     }
+    // Given: they replace the sandbox's; not given: its own are kept.
+    if let Some(ports) = ports
+        && sandbox.ports != ports
+    {
+        sandbox.ports = ports.to_vec();
+        registry::add(sandbox.clone())?;
+    }
     if !created {
         ensure_network(&name)?;
         ensure_container(&mut sandbox, provider.image(), ca_pem, services)?;
@@ -151,7 +161,7 @@ pub(crate) fn prepare(
         services.run_agent_lines(&format!("{CONTAINER_MOUNT_DIR}/{AGENT_SCRIPT}"))
     );
     std::fs::write(dir.join(START_SCRIPT), start_script)?;
-    Ok(Prepared { name, container_id: sandbox.container_id, running, subnet })
+    Ok(Prepared { name, container_id: sandbox.container_id, running, subnet, ports: sandbox.ports })
 }
 
 /// Give every sandbox `ca_pem` (a new daemon's proxy CA) and the current helpers.
@@ -221,6 +231,7 @@ fn create(
         workspace: workspace.path.clone(),
         read_only: workspace.read_only,
         config_home: workspace.config_home.clone(),
+        ports: Vec::new(),
     };
     let created = (|| {
         write_ca_and_helpers(name, ca_pem, services)?;

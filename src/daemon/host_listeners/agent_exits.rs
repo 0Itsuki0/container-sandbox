@@ -31,7 +31,8 @@ pub(super) fn serve(bind: SocketAddr, egress: &Egress, running: &RunningSandboxe
             .and_then(|request| String::from_utf8(request.body).ok()?.trim().parse::<i32>().ok());
         respond(&mut stream, "200 OK", "text/plain", b"");
         // No longer running; notify only if asked (a stop asked for removed it first).
-        if running.lock().unwrap().remove(&sandbox_name).unwrap_or(false) {
+        let removed = running.lock().unwrap().remove(&sandbox_name);
+        if removed.is_some_and(|sandbox| sandbox.notify_on_exit) {
             notify(&sandbox_name, code);
         }
     }

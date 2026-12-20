@@ -15,10 +15,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 
 use super::host_listeners::{self, HostListeners};
+use super::port_relays::{self, PortRelay};
 use super::{DaemonRequest, DaemonResponse, launchd};
 use crate::agent;
 use crate::egress::{Egress, PROXY_PORT};
 use crate::paths;
+use crate::sandbox::PortMapping;
 use crate::sandbox::sandbox_process;
 use crate::sandbox::setup::{self, Workspace};
 
@@ -32,7 +34,18 @@ const SETTINGS_SYNC: Duration = Duration::from_secs(1);
 /// The running sandboxes, and whether to notify when their agent exits (a detached run with
 /// `--notify`). Added when a start is prepared, removed when its agent's exit is reported or a stop
 /// is asked for. Followed, not polled: the daemon exits once it's empty.
-pub(super) type RunningSandboxes = Mutex<HashMap<String, bool>>;
+pub(super) type RunningSandboxes = Mutex<HashMap<String, RunningSandbox>>;
+
+pub(super) struct RunningSandbox {
+    pub(super) notify_on_exit: bool,
+    /// Its published ports; they stop when this entry is removed.
+    _port_relays: Vec<PortRelay>,
+}
+
+/// Relay `ports` to container `container_id` while the sandbox runs.
+fn start_port_relays(ports: &[PortMapping], container_id: &str) -> Result<Vec<PortRelay>> {
+    ports.iter().map(|mapping| port_relays::start(*mapping, container_id)).collect()
+}
 
 /// One CLI command's connection to the daemon, until `close_session`.
 pub struct Session {
@@ -126,9 +139,15 @@ pub fn run() -> Result<()> {
     // No proxy routes and no Keychain reads here: a sandbox gets its route when it's run.
     setup::refresh_ca_and_helpers(egress.ca_cert_pem(), &HostListeners)?;
     // Once, at start: sandboxes already running (this daemon replaced one) keep it up.
-    let running: Arc<RunningSandboxes> = Arc::new(Mutex::new(
-        sandbox_process::running_sandboxes()?.into_iter().map(|sandbox| (sandbox.name, false)).collect(),
-    ));
+    let mut already_running = HashMap::new();
+    for sandbox in sandbox_process::running_sandboxes()? {
+        let port_relays = start_port_relays(&sandbox.ports, &sandbox.container_id).unwrap_or_else(|error| {
+            eprintln!("ports of {}: {error:#}", sandbox.name);
+            Vec::new()
+        });
+        already_running.insert(sandbox.name, RunningSandbox { notify_on_exit: false, _port_relays: port_relays });
+    }
+    let running: Arc<RunningSandboxes> = Arc::new(Mutex::new(already_running));
     host_listeners::start(&egress, &running);
     thread::spawn(|| {
         loop {
@@ -206,6 +225,7 @@ fn handle_request(
             api_key,
             detach_task,
             notify_on_exit,
+            ports,
             workspace,
             read_only,
             config_home,
@@ -219,6 +239,7 @@ fn handle_request(
                 &agent,
                 provider.as_ref(),
                 detach_task.as_deref(),
+                ports.as_deref(),
                 &workspace,
                 egress.ca_cert_pem(),
                 &HostListeners,
@@ -228,8 +249,12 @@ fn handle_request(
             egress.add(&prepared.name, prepared.subnet, vec![provider])?;
             // A running one is still running its earlier start: this prepared none.
             if !prepared.running {
-                let notify = detach_task.is_some() && notify_on_exit;
-                running.lock().unwrap().insert(prepared.name.clone(), notify);
+                let port_relays = start_port_relays(&prepared.ports, &prepared.container_id)?;
+                let entry = RunningSandbox {
+                    notify_on_exit: detach_task.is_some() && notify_on_exit,
+                    _port_relays: port_relays,
+                };
+                running.lock().unwrap().insert(prepared.name.clone(), entry);
             }
             DaemonResponse::RunPrepared {
                 name: prepared.name,

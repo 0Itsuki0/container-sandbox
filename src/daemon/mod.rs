@@ -6,14 +6,18 @@
 //! - `daemon_process`: the daemon process, both ends: start, stop, status, connections, and the process
 //! - `launchd`: the daemon's launchd job and socket
 //! - `host_listeners`: what sandboxes ask of the Mac (open-url, clipboard, file requests)
+//! - `port_relays`: a running sandbox's published ports
 
 mod daemon_process;
 mod host_listeners;
 mod launchd;
+mod port_relays;
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+
+use crate::sandbox::PortMapping;
 
 pub use daemon_process::{
     DaemonStatus, Session, close_session, connect_to_daemon, daemon_status, log_path, open_session,
@@ -32,6 +36,8 @@ pub enum DaemonRequest {
         api_key: Option<String>,
         detach_task: Option<String>,
         notify_on_exit: bool,
+        /// Replaces the sandbox's published ports; `None` keeps them.
+        ports: Option<Vec<PortMapping>>,
         workspace: PathBuf,
         read_only: bool,
         config_home: PathBuf,
