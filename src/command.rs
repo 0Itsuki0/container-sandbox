@@ -1,37 +1,123 @@
 use clap::{Parser, Subcommand};
+use clap::builder::PossibleValuesParser;
+use container_sandbox::agent;
 
 #[derive(Debug, Parser)]
-#[command(name = "container-sandbox", version, about = "Sandboxes for AI agents on Apple container.")]
-pub(crate) struct Arguments {
-    #[command(subcommand)]
-    pub(crate) command: Command,
-}
-
-#[derive(Debug, Subcommand)]
+#[command(
+    name = "container-sandbox",
+    version,
+    about = "Run AI agents in sandboxes on Apple container",
+    long_about = "Run AI agents in sandboxes on Apple container.\n\n\
+        Each sandbox is a container with the directory it was created from mounted at the same path. \
+        The agent's credentials stay on this Mac; the sandbox never holds them.",
+    after_help = "Examples:\n  \
+        # Run claude in a new sandbox for this directory\n  \
+        container-sandbox run claude\n\n  \
+        # Create sandbox \"api\" for this directory, or continue it\n  \
+        container-sandbox run claude --name api\n\n  \
+        # Let it work on a task in the background\n  \
+        container-sandbox run claude --name api --detach \"fix the failing tests\"\n\n  \
+        # List sandboxes, then remove one\n  \
+        container-sandbox ls\n  \
+        container-sandbox rm api"
+)]
 pub(crate) enum Command {
-    /// Create the sandbox if missing, then run its agent attached (or detached with `--detach`).
+    /// Run an agent in a sandbox
+    #[command(
+        long_about = "Run an agent in a sandbox for the current directory, creating it if needed.\n\n\
+            Without --name, every run creates a new sandbox. To continue one, pass its name or UUID (see ls).\n\n\
+            The current directory becomes the sandbox's workspace, mounted at the same path. \
+            The workspace and --ro are fixed when the sandbox is created; \
+            running an existing sandbox from another directory or with another --ro is refused.\n\n\
+            Attached (the default), an existing sandbox resumes its last session. \
+            If it's still working on a detached task, you're asked before that task is stopped.\n\n\
+            With --detach, the agent works on TASK in the background and the sandbox stops when it's done; \
+            a sandbox that's already running is refused.\n\n\
+            The agent's settings come from this shell's config. \
+            If it differs from the one the sandbox uses, you're asked which to use.",
+        after_help = "Examples:\n  \
+            # A new sandbox for this directory\n  \
+            container-sandbox run claude\n\n  \
+            # Create sandbox \"api\", or continue it (resumes its last session)\n  \
+            container-sandbox run claude --name api\n\n  \
+            # Create sandbox \"docs\" with the workspace read-only\n  \
+            container-sandbox run claude --name docs --ro\n\n  \
+            # Work on a task in the background; run --name api again to attach\n  \
+            container-sandbox run claude --name api --detach \"fix the failing tests\""
+    )]
     Run {
-        /// The agent, e.g. `claude`.
+        /// The agent to run
+        #[arg(value_parser = agent_names())]
         agent: String,
-        /// The sandbox's name; a new uuid if omitted.
+        /// Name of the sandbox to create or continue [default: a new UUID]
         #[arg(long)]
         name: Option<String>,
-        /// Run this task headless in the background instead of attaching.
+        /// Work on TASK in the background instead of attaching
         #[arg(long, value_name = "TASK")]
         detach: Option<String>,
-        /// Mount the current directory read-only.
+        /// Mount the workspace read-only (fixed when the sandbox is created)
         #[arg(long)]
         ro: bool,
     },
-    /// Stop a sandbox, keeping it.
-    Stop { id: String },
-    /// Remove a sandbox: container, network, credentials.
-    Rm { id: String },
-    /// Remove every stopped sandbox.
+    /// Stop a sandbox without removing it
+    #[command(
+        long_about = "Stop a sandbox without removing it.\n\n\
+            Its state is kept: run it again (run AGENT --name ID) to continue.",
+        after_help = "Example:\n  container-sandbox stop api"
+    )]
+    Stop {
+        /// The sandbox's name or UUID, as shown by ls
+        id: String,
+    },
+    /// Remove a sandbox
+    #[command(
+        long_about = "Remove a sandbox and its stored credentials.\n\n\
+            Kept: the workspace, and the agent's sessions on this Mac.",
+        after_help = "Example:\n  container-sandbox rm api"
+    )]
+    Rm {
+        /// The sandbox's name or UUID, as shown by ls
+        id: String,
+    },
+    /// Remove all stopped sandboxes
+    #[command(long_about = "Remove all stopped sandboxes, as rm does for each.\n\n\
+        Running sandboxes are left alone. Kept: their workspaces, and the agent's sessions on this Mac.")]
     Prune,
-    /// List sandboxes.
+    /// List sandboxes
     Ls,
-    /// Run the daemon (started by the other commands).
-    #[command(hide = true)]
-    Daemon,
+    /// Manage the daemon
+    #[command(long_about = "Manage the sandbox daemon.\n\n\
+        The other commands start it automatically when they need it; it exits when idle.")]
+    Daemon {
+        #[command(subcommand)]
+        command: DaemonCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum DaemonCommand {
+    /// Start the daemon
+    Start,
+    /// Stop the daemon and the running sandboxes
+    #[command(long_about = "Stop the daemon, and the running sandboxes first: they can't work without it.\n\n\
+        Their state is kept; run them again to continue. The next command starts the daemon again.\n\n\
+        While a sandbox is working on a detached task, nothing is stopped: that would lose the task. \
+        --force stops it too.")]
+    Stop {
+        /// Also stop sandboxes working on a detached task, losing the task
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show the daemon's status
+    Status,
+    /// Show the daemon's log
+    Logs,
+    /// Run the daemon in this process
+    #[command(long_about = "Run the daemon in this process: what start launches in the background.")]
+    Run,
+}
+
+/// The agents `run` accepts, from `agent::ALL`.
+fn agent_names() -> PossibleValuesParser {
+    PossibleValuesParser::new(agent::ALL.iter().map(|(name, _)| *name))
 }

@@ -27,7 +27,15 @@ use crate::egress::Egress;
 use crate::paths;
 use sandbox::{Sandboxes, Workspace};
 
-pub use client::{Session, close_session, connect_to_daemon, open_session};
+pub use client::{
+    DaemonStatus, Session, close_session, connect_to_daemon, daemon_status, open_session, start_daemon,
+    stop_daemon,
+};
+
+/// The daemon's log.
+pub fn log_path() -> Result<PathBuf> {
+    paths::daemon_log()
+}
 
 /// The proxy, on every sandbox network's gateway.
 pub const PROXY_PORT: u16 = 3128;
@@ -66,6 +74,9 @@ pub enum Request {
         config_home: PathBuf,
     },
     Stop { id: String },
+    /// Stop every running sandbox: before the daemon stops, as they can't work without it.
+    /// Refused while one runs a detached task, unless `force`: that would lose the task.
+    StopAll { force: bool },
     Rm { id: String },
     /// `rm` every stopped sandbox.
     Prune,
@@ -230,6 +241,10 @@ fn handle_request(sandboxes: &Sandboxes, request: Request) -> Result<Reply> {
         }
         Request::Stop { id } => {
             sandboxes.stop(&id)?;
+            Reply::Done
+        }
+        Request::StopAll { force } => {
+            sandboxes.stop_all(force)?;
             Reply::Done
         }
         Request::Rm { id } => {

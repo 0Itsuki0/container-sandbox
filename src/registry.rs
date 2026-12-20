@@ -25,6 +25,9 @@ pub struct Sandbox {
     /// Empty for sandboxes made before it was kept.
     #[serde(default)]
     pub config_home: String,
+    /// Its last start was `--detach`: while running, it's working on a detached task.
+    #[serde(default)]
+    pub detached: bool,
 }
 
 pub fn list() -> Result<Vec<Sandbox>> {

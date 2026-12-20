@@ -1,4 +1,3 @@
-mod cli;
 
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -6,8 +5,7 @@ use std::process::{Command as Process, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
-use cli::Cli;
-use command::Command;
+use command::{Command, DaemonCommand};
 use container_sandbox::agent;
 use container_sandbox::daemon::{self, Reply, Request};
 
@@ -16,8 +14,14 @@ mod command;
 // Maybe forwarding all additional arguments directly to container, such as app storage and etc.
 fn main() -> Result<()> {
     // let _cli = Cli::parse();
-    match command::Arguments::parse().command {
-        Command::Daemon => daemon::run()?,
+    match Command::parse() {
+        Command::Daemon { command } => match command {
+            DaemonCommand::Start => daemon::start_daemon()?,
+            DaemonCommand::Stop { force } => daemon::stop_daemon(force)?,
+            DaemonCommand::Status => print_daemon_status()?,
+            DaemonCommand::Logs => print!("{}", std::fs::read_to_string(daemon::log_path()?).unwrap_or_default()),
+            DaemonCommand::Run => daemon::run()?,
+        },
         Command::Run { agent, name, detach, ro } => run(agent, name, detach, ro)?,
         Command::Stop { id } => send_request(Request::Stop { id })?,
         Command::Rm { id } => send_request(Request::Rm { id })?,
@@ -65,7 +69,7 @@ fn run(agent: String, name: Option<String>, detach: Option<String>, read_only: b
     {
         config_home = choose_config_home(id, &old, config_home)?;
     }
-    let request = Request::Run {
+    let mut request = Request::Run {
         name,
         agent,
         api_key,
@@ -87,6 +91,7 @@ fn run(agent: String, name: Option<String>, detach: Option<String>, read_only: b
         return Ok(());
     }
     // `container` can't attach to a running container: stop it, then resume attached.
+    let mut session = session;
     if running {
         print!("{id} is running a detached task. Stop it and resume attached? [y/N] ");
         std::io::stdout().flush()?;
@@ -97,6 +102,12 @@ fn run(agent: String, name: Option<String>, detach: Option<String>, read_only: b
             return Ok(());
         }
         run_container(&["stop", &id])?;
+        // Prepared again now that it's stopped: the sandbox is attached from here on.
+        daemon::close_session(session);
+        if let Request::Run { name, .. } = &mut request {
+            *name = Some(id.clone());
+        }
+        session = daemon::open_session(daemon::connect_to_daemon()?, &request)?.0;
     }
     let status = Process::new("container")
         .args(["start", "-a", "-i", &id])
@@ -146,6 +157,19 @@ fn run_container(args: &[&str]) -> Result<()> {
         args.join(" "),
         String::from_utf8_lossy(&output.stderr).trim()
     );
+    Ok(())
+}
+
+fn print_daemon_status() -> Result<()> {
+    let status = daemon::daemon_status()?;
+    let state = match status.pid {
+        Some(pid) => format!("● running (pid {pid})"),
+        None if status.registered => "○ stopped (starts when a command needs it)".to_owned(),
+        None => "○ not set up (the first command sets it up)".to_owned(),
+    };
+    println!("Status:  {state}");
+    println!("Socket:  {}", status.socket.display());
+    println!("Logs:    {}", status.log.display());
     Ok(())
 }
 

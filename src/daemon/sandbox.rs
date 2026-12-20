@@ -131,6 +131,12 @@ impl Sandboxes {
             )
         });
         // Every new session gets a known id, kept as the sandbox's last session.
+        // A running sandbox keeps its mode: its start already happened (an attached run asks
+        // to stop it first, then prepares again).
+        if !running && sandbox.detached != detach.is_some() {
+            sandbox.detached = detach.is_some();
+            registry::add(sandbox.clone())?;
+        }
         let session_id = match (&resumable, detach) {
             (Some(session_id), None) => session_id.clone(),
             _ => {
@@ -170,6 +176,32 @@ impl Sandboxes {
         self.reconcile()?;
         ensure!(self.find(id)?.is_some(), "no sandbox {id}");
         run_container(&["stop", id])?;
+        Ok(())
+    }
+
+    /// Stop every running sandbox. Their state is kept; the next `run` resumes them.
+    /// Refused, stopping nothing, while one runs a detached task, unless `force`.
+    pub(super) fn stop_all(&self, force: bool) -> Result<()> {
+        let _operation = self.operation.lock().unwrap();
+        let states = container_states()?;
+        let running: Vec<Sandbox> = registry::list()?
+            .into_iter()
+            .filter(|sandbox| states.get(&sandbox.id).is_some_and(|state| state == "running"))
+            .collect();
+        let detached: Vec<&str> = running
+            .iter()
+            .filter(|sandbox| sandbox.detached)
+            .map(|sandbox| sandbox.id.as_str())
+            .collect();
+        if !force && !detached.is_empty() {
+            bail!(
+                "running a detached task: {}. Nothing stopped; --force stops them too, losing their tasks",
+                detached.join(", ")
+            );
+        }
+        for sandbox in &running {
+            run_container(&["stop", &sandbox.id])?;
+        }
         Ok(())
     }
 
@@ -248,6 +280,8 @@ impl Sandboxes {
                 workspace: workspace.path.display().to_string(),
                 read_only: workspace.read_only,
                 config_home: workspace.config_home.display().to_string(),
+                // Set by the run that follows.
+                detached: false,
             };
             std::fs::create_dir_all(paths::settings_mirror_dir(id)?)?;
             let read_write: Vec<Mount> =
