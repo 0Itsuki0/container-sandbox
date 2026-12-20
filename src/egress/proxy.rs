@@ -33,9 +33,9 @@ use super::service_auth::{Body, ServiceAuth, full_body};
 /// A running proxy. Dropping it stops the proxy.
 pub(crate) struct Egress {
     ca_pem: String,
-    state: Arc<State>,
+    shared: Arc<ProxyShared>,
     shutdown: Option<oneshot::Sender<()>>,
-    thread: Option<thread::JoinHandle<()>>,
+    serving_thread: Option<thread::JoinHandle<()>>,
 }
 
 /// An IPv4 subnet, e.g. `192.168.65.0/24`.
@@ -69,25 +69,27 @@ impl Subnet {
 
 /// One sandbox the proxy serves.
 struct SandboxRoute {
-    sandbox_id: String,
+    sandbox_name: String,
     subnet: Subnet,
     auths: Vec<Arc<dyn ServiceAuth>>,
 }
 
 impl SandboxRoute {
     /// Keychain account for `auth`'s credential in this sandbox.
-    fn account(&self, auth: &dyn ServiceAuth) -> String {
-        keychain::account(&self.sandbox_id, auth.service())
+    fn keychain_account(&self, auth: &dyn ServiceAuth) -> String {
+        keychain::account(&self.sandbox_name, auth.service())
     }
 }
 
-struct State {
+/// What every proxied connection shares: the sandboxes' routes, the CA it intercepts with, the
+/// connector for upstream TLS.
+struct ProxyShared {
     routes: RwLock<Vec<Arc<SandboxRoute>>>,
     ca: Ca,
     upstream_tls: TlsConnector,
 }
 
-impl State {
+impl ProxyShared {
     fn route_for(&self, ip: IpAddr) -> Option<Arc<SandboxRoute>> {
         let routes = self.routes.read().unwrap();
         routes.iter().find(|route| route.subnet.contains(ip)).cloned()
@@ -102,7 +104,7 @@ impl Egress {
         let listener = std::net::TcpListener::bind(bind)?;
         listener.set_nonblocking(true)?;
 
-        let state = Arc::new(State {
+        let shared = Arc::new(ProxyShared {
             routes: RwLock::default(),
             ca,
             upstream_tls: upstream_tls_connector()?,
@@ -110,53 +112,53 @@ impl Egress {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let (shutdown, stop) = oneshot::channel();
-        let thread = {
-            let state = state.clone();
-            thread::spawn(move || runtime.block_on(serve(listener, state, stop)))
+        let (shutdown, shutdown_signal) = oneshot::channel();
+        let serving_thread = {
+            let shared = shared.clone();
+            thread::spawn(move || runtime.block_on(serve(listener, shared, shutdown_signal)))
         };
         Ok(Self {
             ca_pem,
-            state,
+            shared,
             shutdown: Some(shutdown),
-            thread: Some(thread),
+            serving_thread: Some(serving_thread),
         })
     }
 
-    /// Serve connections from `subnet` as `sandbox_id`, with `auths`.
+    /// Serve connections from `subnet` as `sandbox_name`, with `auths`.
     /// An auth without a credential gets the one Keychain kept from its last launch.
-    pub(crate) fn add(&self, sandbox_id: &str, subnet: Subnet, auths: Vec<Arc<dyn ServiceAuth>>) -> Result<()> {
+    pub(crate) fn add(&self, sandbox_name: &str, subnet: Subnet, auths: Vec<Arc<dyn ServiceAuth>>) -> Result<()> {
         let route = SandboxRoute {
-            sandbox_id: sandbox_id.to_owned(),
+            sandbox_name: sandbox_name.to_owned(),
             subnet,
             auths,
         };
         for auth in &route.auths {
             if auth.credential().is_none()
-                && let Some(cred) = keychain::load(&route.account(auth.as_ref()))
+                && let Some(cred) = keychain::load(&route.keychain_account(auth.as_ref()))
                     .context("reading the sandbox's credential from Keychain (access denied?)")?
             {
                 auth.set_credential(cred);
             }
         }
-        self.state.routes.write().unwrap().push(Arc::new(route));
+        self.shared.routes.write().unwrap().push(Arc::new(route));
         Ok(())
     }
 
-    /// Stop serving `sandbox_id`.
-    pub(crate) fn remove(&self, sandbox_id: &str) {
-        let mut routes = self.state.routes.write().unwrap();
-        routes.retain(|route| route.sandbox_id != sandbox_id);
+    /// Stop serving `sandbox_name`.
+    pub(crate) fn remove(&self, sandbox_name: &str) {
+        let mut routes = self.shared.routes.write().unwrap();
+        routes.retain(|route| route.sandbox_name != sandbox_name);
     }
 
-    /// Delete `auth`'s credential kept for `sandbox_id`.
-    pub(crate) fn delete_credential(sandbox_id: &str, auth: &dyn ServiceAuth) -> Result<()> {
-        keychain::delete(&keychain::account(sandbox_id, auth.service()))
+    /// Delete `auth`'s credential kept for `sandbox_name`.
+    pub(crate) fn delete_credential(sandbox_name: &str, auth: &dyn ServiceAuth) -> Result<()> {
+        keychain::delete(&keychain::account(sandbox_name, auth.service()))
     }
 
     /// The sandbox whose subnet `ip` is in.
     pub(crate) fn sandbox_of(&self, ip: IpAddr) -> Option<String> {
-        self.state.route_for(ip).map(|route| route.sandbox_id.clone())
+        self.shared.route_for(ip).map(|route| route.sandbox_name.clone())
     }
 
     /// The CA certificate (PEM) the container must trust.
@@ -170,7 +172,7 @@ impl Drop for Egress {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
-        if let Some(thread) = self.thread.take() {
+        if let Some(thread) = self.serving_thread.take() {
             let _ = thread.join();
         }
     }
@@ -196,22 +198,22 @@ fn empty_response(code: StatusCode) -> Response<Body> {
 
 async fn serve(
     listener: std::net::TcpListener,
-    state: Arc<State>,
-    mut stop: oneshot::Receiver<()>,
+    shared: Arc<ProxyShared>,
+    mut shutdown_signal: oneshot::Receiver<()>,
 ) {
     let Ok(listener) = TcpListener::from_std(listener) else {
         return;
     };
     loop {
         tokio::select! {
-            _ = &mut stop => return,
+            _ = &mut shutdown_signal => return,
             accepted = listener.accept() => {
                 let Ok((stream, peer)) = accepted else { continue };
                 // Only registered sandboxes; anything else (LAN, other networks) is dropped.
-                let Some(route) = state.route_for(peer.ip()) else { continue };
-                let state = state.clone();
+                let Some(route) = shared.route_for(peer.ip()) else { continue };
+                let shared = shared.clone();
                 tokio::spawn(async move {
-                    let service = service_fn(move |req| handle_proxy_request(state.clone(), route.clone(), req));
+                    let service = service_fn(move |req| handle_proxy_request(shared.clone(), route.clone(), req));
                     let _ = http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), service)
                         .with_upgrades()
@@ -224,7 +226,7 @@ async fn serve(
 
 /// Answer one proxy request: CONNECT opens a tunnel, anything else is plain HTTP.
 async fn handle_proxy_request(
-    state: Arc<State>,
+    shared: Arc<ProxyShared>,
     route: Arc<SandboxRoute>,
     req: Request<Incoming>,
 ) -> Result<Response<Body>, Infallible> {
@@ -244,7 +246,7 @@ async fn handle_proxy_request(
         let auth = route.auths.iter().find(|auth| auth.intercepts(&host)).cloned();
         let _ = match auth {
             Some(auth) if authority.port_u16() == Some(443) => {
-                intercept(state, route, auth, client, host).await
+                intercept(shared, route, auth, client, host).await
             }
             _ => tunnel(client, &authority).await,
         };
@@ -277,22 +279,22 @@ async fn tunnel(mut client: TokioIo<Upgraded>, authority: &Authority) -> Result<
 
 /// Terminate TLS for `host` and send each request through `auth`'s hooks.
 async fn intercept(
-    state: Arc<State>,
+    shared: Arc<ProxyShared>,
     route: Arc<SandboxRoute>,
     auth: Arc<dyn ServiceAuth>,
     client: TokioIo<Upgraded>,
     host: String,
 ) -> Result<()> {
-    let tls = TlsAcceptor::from(state.ca.server_config(&host)?)
+    let tls = TlsAcceptor::from(shared.ca.server_config(&host)?)
         .accept(client)
         .await?;
     // One upstream connection per client connection, reused across its requests.
     let upstream = Arc::new(Mutex::new(None));
     let service = service_fn(move |req| {
-        let (state, route, auth) = (state.clone(), route.clone(), auth.clone());
+        let (shared, route, auth) = (shared.clone(), route.clone(), auth.clone());
         let (host, upstream) = (host.clone(), upstream.clone());
         async move {
-            let res = forward_intercepted(&state, &route, auth.as_ref(), &host, &upstream, req).await;
+            let res = forward_intercepted(&shared, &route, auth.as_ref(), &host, &upstream, req).await;
             Ok::<_, Infallible>(res.unwrap_or_else(|_| empty_response(StatusCode::BAD_GATEWAY)))
         }
     });
@@ -303,7 +305,7 @@ async fn intercept(
 }
 
 async fn forward_intercepted(
-    state: &State,
+    shared: &ProxyShared,
     route: &SandboxRoute,
     auth: &dyn ServiceAuth,
     host: &str,
@@ -331,7 +333,7 @@ async fn forward_intercepted(
     let mut upstream = upstream.lock().await;
     let sender = match upstream.take() {
         Some(sender) if !sender.is_closed() => upstream.insert(sender),
-        _ => upstream.insert(connect_upstream(state, host).await?),
+        _ => upstream.insert(connect_upstream(shared, host).await?),
     };
     sender.ready().await?;
     let res = sender.send_request(req).await?.map(BodyExt::boxed);
@@ -340,14 +342,14 @@ async fn forward_intercepted(
     let (res, issued) = auth.on_response(&uri, res).await?;
     // Kept for the next launch; this one already holds it in memory.
     if let Some(issued) = issued {
-        keychain::save(&route.account(auth), &issued)?;
+        keychain::save(&route.keychain_account(auth), &issued)?;
     }
     Ok(res)
 }
 
-async fn connect_upstream(state: &State, host: &str) -> Result<SendRequest<Body>> {
+async fn connect_upstream(shared: &ProxyShared, host: &str) -> Result<SendRequest<Body>> {
     let tcp = TcpStream::connect((host, 443)).await?;
-    let tls = state
+    let tls = shared
         .upstream_tls
         .connect(ServerName::try_from(host.to_owned())?, tcp)
         .await?;

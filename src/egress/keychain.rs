@@ -11,9 +11,9 @@ const KEYCHAIN_SERVICE: &str = "container-sandbox";
 /// `errSecItemNotFound`.
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 
-/// The account of `service`'s credential in `sandbox_id`.
-pub(super) fn account(sandbox_id: &str, service: &str) -> String {
-    format!("{sandbox_id}/{service}")
+/// The account of `service`'s credential in `sandbox_name`.
+pub(super) fn account(sandbox_name: &str, service: &str) -> String {
+    format!("{sandbox_name}/{service}")
 }
 
 pub(super) fn load(account: &str) -> Result<Option<RealCredential>> {
