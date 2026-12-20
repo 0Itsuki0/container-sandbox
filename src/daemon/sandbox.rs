@@ -60,7 +60,9 @@ const HOST_PATHS_HOOK: &str = include_str!("host_paths_hook.py");
 /// Where `paths::sandbox_dir(id)` appears in the container.
 const CONTAINER_MOUNT_DIR: &str = "/mnt/container-sandbox";
 /// Where `paths::read_only_mirror_dir(id)` appears in the container, read-only.
-const CONTAINER_SETTINGS_DIR: &str = "/mnt/container-sandbox-settings";
+const CONTAINER_READ_ONLY_SETTINGS_DIR: &str = "/mnt/container-sandbox-settings";
+/// Where each read-write setting's mount source appears in the container, at its path in the config dir.
+const CONTAINER_READ_WRITE_SETTINGS_DIR: &str = "/mnt/container-sandbox-read-write-settings";
 
 /// Asks the host to open one http(s) URL. Installed as `xdg-open` and set as `BROWSER`.
 const OPEN_URL_HELPER: &str = r#"#!/bin/sh
@@ -188,7 +190,7 @@ impl Sandboxes {
             "export PATH={CONTAINER_MOUNT_DIR}/bin:$PATH\n{}{}{}{}",
             clipboard_setup(gateway),
             host_paths_setup(gateway),
-            read_only_setting_symlink_lines(&read_only),
+            setting_symlink_lines(provider.config_dir_in_container(), &read_only, &read_write),
             provider.startup_script(&mode, session_id)
         );
         std::fs::write(paths::sandbox_dir(&id)?.join("start.sh"), script)?;
@@ -409,15 +411,17 @@ fn create_container(
     let mut args = vec!["create", "-t", "-i", "--name", id, "--network", network];
     args.extend(["--cap-drop", "NET_RAW", "-v", &mount]);
     args.extend(["--mount", &workspace_mount, "-w", &path]);
-    // Read-only settings: one mirror folder, symlinked into place by `start.sh`.
-    // Read-write settings: through the sandbox's mount sources, repointed before each start.
+    // Both symlinked into the agent's config dir by `start.sh`.
+    // Read-only settings: one mirror folder.
+    // Read-write settings: each through its mount source, repointed before each start.
     let mut volumes = vec![format!(
-        "{}:{CONTAINER_SETTINGS_DIR}:ro",
+        "{}:{CONTAINER_READ_ONLY_SETTINGS_DIR}:ro",
         paths::read_only_mirror_dir(id)?.display()
     )];
     for mount in read_write {
-        let source = mount_source_path(id, &mount.container)?;
-        volumes.push(format!("{}:{}", source.display(), mount.container.display()));
+        let source = mount_source_path(id, &mount.in_config_dir)?;
+        let target = Path::new(CONTAINER_READ_WRITE_SETTINGS_DIR).join(&mount.in_config_dir);
+        volumes.push(format!("{}:{}", source.display(), target.display()));
     }
     for volume in &volumes {
         // `-v` separates its fields with colons.
@@ -454,7 +458,7 @@ fn repoint_mount_sources(id: &str, read_write: &[Mount]) -> Result<()> {
             mount.host.display()
         );
         std::fs::create_dir_all(&mount.host)?;
-        let source = mount_source_path(id, &mount.container)?;
+        let source = mount_source_path(id, &mount.in_config_dir)?;
         if let Some(parent) = source.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -467,25 +471,23 @@ fn repoint_mount_sources(id: &str, read_write: &[Mount]) -> Result<()> {
     Ok(())
 }
 
-/// Where the mount source for `container` lives on the host: the container path, under `mount_sources_dir`.
-fn mount_source_path(id: &str, container: &Path) -> Result<PathBuf> {
-    let relative = container.strip_prefix("/").unwrap_or(container);
-    Ok(paths::mount_sources_dir(id)?.join(relative))
+/// Where the mount source for `in_config_dir` lives on the host: under `mount_sources_dir`.
+fn mount_source_path(id: &str, in_config_dir: &Path) -> Result<PathBuf> {
+    Ok(paths::mount_sources_dir(id)?.join(in_config_dir))
 }
 
 /// Mirror sandbox `id`'s read-only settings from the host.
 fn mirror_read_only_settings(id: &str, read_only: &[Mount]) -> Result<()> {
     std::fs::create_dir_all(paths::read_only_mirror_dir(id)?)?;
     for mount in read_only {
-        mirror::sync(&mount.host, &read_only_mirror_path(id, &mount.container)?)?;
+        mirror::sync(&mount.host, &read_only_mirror_path(id, &mount.in_config_dir)?)?;
     }
     Ok(())
 }
 
-/// Where the mirror of `container` lives on the host: the container path, under the mirror dir.
-fn read_only_mirror_path(id: &str, container: &Path) -> Result<PathBuf> {
-    let relative = container.strip_prefix("/").unwrap_or(container);
-    Ok(paths::read_only_mirror_dir(id)?.join(relative))
+/// Where the mirror of `in_config_dir` lives on the host: under the mirror dir.
+fn read_only_mirror_path(id: &str, in_config_dir: &Path) -> Result<PathBuf> {
+    Ok(paths::read_only_mirror_dir(id)?.join(in_config_dir))
 }
 
 /// Shell lines giving the agent the Mac's clipboard (images in, text out), for both ways agents read it:
@@ -510,21 +512,24 @@ fn host_paths_setup(gateway: Ipv4Addr) -> String {
     )
 }
 
-/// Shell lines symlinking each read-only setting into place, from the mounted mirror.
-/// Symlinks even what's missing on the host yet: it appears once the host has it.
-/// A real file or folder already at the path is left alone.
-fn read_only_setting_symlink_lines(read_only: &[Mount]) -> String {
-    let mut lines = String::new();
-    for mount in read_only {
-        let link = mount.container.display().to_string();
-        let target = format!("{CONTAINER_SETTINGS_DIR}{link}");
-        let parent = mount.container.parent().unwrap_or(Path::new("/")).display().to_string();
-        lines.push_str(&format!(
-            "mkdir -p {parent} && {{ [ -L {link} ] || [ ! -e {link} ]; }} && ln -sfn {target} {link}\n",
-            parent = quote(&parent),
-            link = quote(&link),
-            target = quote(&target),
-        ));
+/// Shell lines symlinking each setting into the agent's config dir (`config_dir`, a shell
+/// expression resolved in the container), from where it's mounted: the read-only mirror, or the
+/// read-write mount. A read-only one missing on the host yet is symlinked too: it appears once the
+/// host has it. A real file or folder already at the path is left alone.
+fn setting_symlink_lines(config_dir: &str, read_only: &[Mount], read_write: &[Mount]) -> String {
+    let mut lines = format!("config_dir=\"{config_dir}\"\n");
+    let mounted = [(CONTAINER_READ_ONLY_SETTINGS_DIR, read_only), (CONTAINER_READ_WRITE_SETTINGS_DIR, read_write)];
+    for (mount_dir, mounts) in mounted {
+        for mount in mounts {
+            let target = Path::new(mount_dir).join(&mount.in_config_dir).display().to_string();
+            let link = format!("\"$config_dir\"/{}", quote(&mount.in_config_dir.display().to_string()));
+            let parent = mount.in_config_dir.parent().unwrap_or(Path::new("")).display().to_string();
+            lines.push_str(&format!(
+                "mkdir -p \"$config_dir\"/{parent} && {{ [ -L {link} ] || [ ! -e {link} ]; }} && ln -sfn {target} {link}\n",
+                parent = quote(&parent),
+                target = quote(&target),
+            ));
+        }
     }
     lines
 }

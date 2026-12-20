@@ -17,9 +17,6 @@ use crate::shell::quote;
 
 /// Claude asks once whether to use a detected key, like on the host; the proxy sets the real one.
 const PLACEHOLDER_API_KEY: &str = "sk-ant-api03-proxy-managed";
-/// Claude's config dir in the container: set explicitly by `startup_script` (not left to the
-/// image's `HOME` / `CLAUDE_CONFIG_DIR`), so it's where `setting_mounts` puts things.
-const CONTAINER_CONFIG_DIR: &str = "/home/agent/.claude";
 /// Shared read-only, from the host's `~/.claude`. Read-only because the host's Claude loads them too,
 /// outside the sandbox: plugins and skills can carry hooks (shell commands), and `CLAUDE.md`, rules,
 /// agents, commands, skills and output styles are instructions. Writable, a prompt-injected agent could run code on
@@ -63,7 +60,8 @@ impl AgentProvider for Claude {
     }
 
     fn startup_script(&self, mode: &StartMode, session_id: &str) -> String {
-        let mut script = format!("export CLAUDE_CONFIG_DIR={CONTAINER_CONFIG_DIR}\n");
+        let config_dir = self.config_dir_in_container();
+        let mut script = String::new();
         // Placeholders only, so writing them inline exposes nothing.
         match self.credential() {
             Some(RealCredential::ApiKey(_)) => {
@@ -72,7 +70,7 @@ impl AgentProvider for Claude {
             Some(oauth) => {
                 if let Some(content) = credentials_file(&oauth) {
                     script.push_str(&format!(
-                        "mkdir -p \"$CLAUDE_CONFIG_DIR\" && cat > \"$CLAUDE_CONFIG_DIR/.credentials.json\" <<'EOF'\n{content}\nEOF\n"
+                        "mkdir -p \"{config_dir}\" && cat > \"{config_dir}/.credentials.json\" <<'EOF'\n{content}\nEOF\n"
                     ));
                 }
             }
@@ -96,6 +94,12 @@ impl AgentProvider for Claude {
         script
     }
 
+    /// As Claude resolves it. Left to the image: its own `~/.claude.json` sits next to it (with
+    /// `CLAUDE_CONFIG_DIR` set elsewhere, Claude looks for `.claude.json` there instead).
+    fn config_dir_in_container(&self) -> &'static str {
+        "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+    }
+
     /// `CLAUDE_CONFIG_DIR` if set (as Claude honours it), else `~/.claude`.
     fn config_home(&self) -> Result<PathBuf> {
         if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
@@ -110,13 +114,11 @@ impl AgentProvider for Claude {
     /// - read-only mount: will be removed by Mirror (daemon): mirror::sync.
     /// - read/write: an empty folder will be created on the host by repoint_mount_sources (src/daemon/sandbox.rs:479)
     fn setting_mounts(&self, config_home: &Path, workspace: &Path) -> Vec<Mount> {
-        let host = config_home;
-        let container = Path::new(CONTAINER_CONFIG_DIR);
         let mut mounts: Vec<Mount> = READ_ONLY_SETTINGS
             .iter()
             .map(|name| Mount {
-                host: host.join(name),
-                container: container.join(name),
+                host: config_home.join(name),
+                in_config_dir: PathBuf::from(name),
                 read_only: true,
             })
             .collect();
@@ -124,8 +126,8 @@ impl AgentProvider for Claude {
         // a session started in the sandbox resumes on the host, and the other way round.
         let project = Path::new(PROJECTS_DIR).join(project_dir_name(workspace));
         mounts.push(Mount {
-            host: host.join(&project),
-            container: container.join(&project),
+            host: config_home.join(&project),
+            in_config_dir: project,
             read_only: false,
         });
         mounts
@@ -453,7 +455,7 @@ mod tests {
     fn api_key_mode_exports_a_placeholder_key() {
         let script = new_session(Claude::new(Some("real-key"))).startup_script(&StartMode::Interactive, "s");
         assert!(script.starts_with(&format!(
-            "export CLAUDE_CONFIG_DIR=/home/agent/.claude\nexport ANTHROPIC_API_KEY={PLACEHOLDER_API_KEY}\n"
+            "export ANTHROPIC_API_KEY={PLACEHOLDER_API_KEY}\n"
         )));
         assert!(!script.contains("real-key"));
     }
@@ -464,7 +466,7 @@ mod tests {
         claude.set_credential(oauth());
         let script = claude.startup_script(&StartMode::Interactive, "s");
         assert!(script.starts_with(
-            "export CLAUDE_CONFIG_DIR=/home/agent/.claude\nmkdir -p \"$CLAUDE_CONFIG_DIR\" && cat > \"$CLAUDE_CONFIG_DIR/.credentials.json\" <<'EOF'\n"
+            "mkdir -p \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}\" && cat > \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.credentials.json\" <<'EOF'\n"
         ));
         assert!(!script.contains("real-access"));
         assert!(script.contains("\nEOF\nexec claude --dangerously-skip-permissions --session-id 's' --settings "));
@@ -474,7 +476,7 @@ mod tests {
     fn without_credential_only_execs_claude() {
         let script = new_session(Claude::new(None)).startup_script(&StartMode::Interactive, "s");
         assert!(script.starts_with(
-            "export CLAUDE_CONFIG_DIR=/home/agent/.claude\nexec claude --dangerously-skip-permissions --session-id 's' --settings "
+            "exec claude --dangerously-skip-permissions --session-id 's' --settings "
         ));
     }
 
@@ -516,12 +518,12 @@ mod tests {
     fn setting_mounts_share_settings_read_only_and_the_project_read_write() -> Result<()> {
         let host = Path::new("/Users/me/.claude");
         let mounts = Claude::new(None).setting_mounts(host, Path::new("/Users/me/app"));
-        let read_only: Vec<_> = mounts.iter().filter(|m| m.read_only).map(|m| m.container.clone()).collect();
+        let read_only: Vec<_> = mounts.iter().filter(|m| m.read_only).map(|m| m.in_config_dir.clone()).collect();
         assert_eq!(read_only.len(), 8);
-        assert!(read_only.contains(&Path::new("/home/agent/.claude/settings.json").to_path_buf()));
+        assert!(read_only.contains(&PathBuf::from("settings.json")));
         let project = mounts.iter().find(|m| !m.read_only).unwrap();
         assert_eq!(project.host, host.join("projects/-Users-me-app"));
-        assert_eq!(project.container, Path::new("/home/agent/.claude/projects/-Users-me-app"));
+        assert_eq!(project.in_config_dir, Path::new("projects/-Users-me-app"));
         Ok(())
     }
 

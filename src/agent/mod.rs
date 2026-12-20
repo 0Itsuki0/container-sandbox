@@ -19,13 +19,16 @@ pub enum StartMode<'a> {
     Detached { prompt: &'a str },
 }
 
-/// A host path mounted into the agent's container.
+/// A host path shared with the agent's container, at `in_config_dir` under the agent's config dir
+/// there. Mounted at a fixed path of ours, then symlinked into place by `start.sh`: the config dir
+/// is resolved inside the container (`AgentProvider::config_dir_in_container`).
 /// Read-write: a folder, created on the host if missing (a mount source must exist). Not a file: a
 /// single-file mount breaks on a rename-save, and a missing path doesn't say which to create.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Mount {
     pub(crate) host: PathBuf,
-    pub(crate) container: PathBuf,
+    /// Relative to the agent's config dir in the container.
+    pub(crate) in_config_dir: PathBuf,
     pub(crate) read_only: bool,
 }
 
@@ -41,6 +44,10 @@ pub trait AgentProvider: ServiceAuth {
     /// The container's shell script: put the agent in its credential's auth mode, then exec it in
     /// `mode`, in session `session_id` (new, if from `new_session_id`, else resumed).
     fn startup_script(&self, mode: &StartMode, session_id: &str) -> String;
+
+    /// The agent's config dir in the container: a shell expression, evaluated by `start.sh` in the
+    /// container's environment, as the agent itself resolves it.
+    fn config_dir_in_container(&self) -> &'static str;
 
     /// The agent's config dir on the host, from this process's environment.
     /// Called by the CLI, so the current command's environment decides.
