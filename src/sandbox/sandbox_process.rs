@@ -112,6 +112,42 @@ pub fn run(
     Ok(())
 }
 
+/// Change sandbox `name`'s settings; each `None` keeps its own. A running sandbox is refused,
+/// unless `force`, which stops it first. Volumes and the workspace's access rebuild its container.
+pub fn update(
+    name: &str,
+    read_only: Option<bool>,
+    volumes: Option<Vec<Volume>>,
+    ports: Option<Vec<PortMapping>>,
+    force: bool,
+) -> Result<()> {
+    let volumes = volumes.map(|volumes| volumes.into_iter().map(Volume::resolved).collect::<Result<Vec<_>>>()).transpose()?;
+    if force {
+        stop(name)?;
+    }
+    let request = DaemonRequest::Update { name: name.to_owned(), read_only, volumes, ports };
+    let (session, response) = daemon::open_session(daemon::connect_to_daemon()?, &request)?;
+    daemon::close_session(session);
+    let DaemonResponse::Updated { container_rebuilt } = response else {
+        bail!("unexpected response from the daemon");
+    };
+    if container_rebuilt {
+        eprintln!(
+            "note: {name}'s container was rebuilt: what was installed in it, and the agent's state in its home folder (~/.claude.json), are gone"
+        );
+    }
+    let sandbox = registry::find(name)?.ok_or_else(|| anyhow!("no sandbox {name}"))?;
+    print_configuration(&sandbox);
+    Ok(())
+}
+
+/// Sandbox `name`'s configuration, as `run` prints it before starting it; without the daemon.
+pub fn inspect(name: &str) -> Result<()> {
+    let sandbox = registry::find(name)?.ok_or_else(|| anyhow!("no sandbox {name}"))?;
+    print_configuration(&sandbox);
+    Ok(())
+}
+
 /// `--ro`, `-p` and `-v` count only when `run` creates a sandbox: for `existing`, say which given
 /// ones differ from its own, which are used.
 fn warn_creation_settings_ignored(existing: &Sandbox, read_only: bool, ports: &[PortMapping], volumes: &[Volume]) {

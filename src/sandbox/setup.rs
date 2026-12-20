@@ -7,7 +7,7 @@ use std::os::unix::fs::symlink;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
 
 use super::container::{ContainerState, container_image, container_states, network_name, run_container};
@@ -168,6 +168,61 @@ pub(crate) fn prepare(
         ports: sandbox.ports,
         remove_after_run: sandbox.remove_after_run,
     })
+}
+
+/// Changes to a sandbox's settings (`update`): each `None` keeps its own.
+pub(crate) struct SettingsUpdate {
+    pub(crate) read_only: Option<bool>,
+    pub(crate) volumes: Option<Vec<Volume>>,
+    pub(crate) ports: Option<Vec<PortMapping>>,
+}
+
+/// Apply `changes` to stopped sandbox `name`. The workspace's access and the volumes are fixed in
+/// its container: if they change, the container is rebuilt now, a new one created before the old
+/// one is removed, so a failure leaves the sandbox as it was. Ports aren't: the next start reads
+/// them. Returns whether the container was rebuilt.
+pub(crate) fn update(
+    name: &str,
+    changes: SettingsUpdate,
+    ca_pem: &str,
+    services: &dyn HostServices,
+) -> Result<bool> {
+    let _sandbox_lock = lock::acquire(name)?;
+    let mut sandbox = registry::find(name)?.ok_or_else(|| anyhow!("no sandbox {name}"))?;
+    ensure!(
+        container_states()?.get(&sandbox.container_id) != Some(&ContainerState::Running),
+        "sandbox {name} is running: stop it first, or update it with --force"
+    );
+    let built_in_container = (sandbox.read_only, sandbox.volumes.clone());
+    if let Some(read_only) = changes.read_only {
+        sandbox.read_only = read_only;
+    }
+    if let Some(volumes) = changes.volumes {
+        for volume in &volumes {
+            ensure_target_is_free(&volume.target, &sandbox.workspace)?;
+        }
+        sandbox.volumes = volumes;
+    }
+    if let Some(ports) = changes.ports {
+        sandbox.ports = ports;
+    }
+    let rebuild = (sandbox.read_only, sandbox.volumes.clone()) != built_in_container;
+    if rebuild {
+        let provider =
+            agent::get(&sandbox.agent, None).with_context(|| format!("unsupported agent: {}", sandbox.agent))?;
+        let old_container_id = std::mem::replace(&mut sandbox.container_id, uuid::Uuid::new_v4().to_string());
+        ensure_network(name)?;
+        write_ca_and_helpers(name, ca_pem, services)?;
+        if let Err(error) = create_container(&sandbox, provider.image(), services) {
+            let _ = run_container(&["rm", &sandbox.container_id]);
+            return Err(error);
+        }
+        if container_image(&old_container_id)?.is_some() {
+            run_container(&["rm", &old_container_id])?;
+        }
+    }
+    registry::add(sandbox)?;
+    Ok(rebuild)
 }
 
 /// Give every sandbox `ca_pem` (a new daemon's proxy CA) and the current helpers.

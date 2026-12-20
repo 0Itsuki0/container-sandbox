@@ -49,6 +49,14 @@ pub enum DaemonRequest {
     /// Stop every running sandbox: before the daemon stops, as they can't work without it.
     /// Refused while one is running, unless `force`: that would lose its work in progress.
     StopAll { force: bool },
+    /// Change stopped sandbox `name`'s settings (`update`); each `None` keeps its own. Volumes are
+    /// resolved.
+    Update {
+        name: String,
+        read_only: Option<bool>,
+        volumes: Option<Vec<Volume>>,
+        ports: Option<Vec<PortMapping>>,
+    },
     /// Drop what the daemon holds of sandbox `name` (its proxy route, its running entry), before
     /// the CLI stops or removes it: a stop asked for doesn't notify.
     Forget { name: String },
@@ -58,6 +66,8 @@ pub enum DaemonRequest {
 pub enum DaemonResponse {
     /// Ready to `container start container_id`. `running`: already running (a detached task).
     RunPrepared { name: String, container_id: String, running: bool },
+    /// `container_rebuilt`: its container was rebuilt (what was installed in it is gone).
+    Updated { container_rebuilt: bool },
     Done,
     Error(String),
 }

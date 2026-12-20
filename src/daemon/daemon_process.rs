@@ -22,7 +22,7 @@ use crate::egress::{Egress, PROXY_PORT};
 use crate::paths;
 use crate::sandbox::PortMapping;
 use crate::sandbox::sandbox_process;
-use crate::sandbox::setup::{self, Workspace};
+use crate::sandbox::setup::{self, SettingsUpdate, Workspace};
 
 /// How long the daemon stays with no connection and no running sandbox before exiting:
 /// lets a relaunch reuse it, and ends a daemon that started but never got a request.
@@ -288,6 +288,11 @@ fn handle_request(
                 sandbox_process::stop_container_of(&sandbox.name)?;
             }
             DaemonResponse::Done
+        }
+        DaemonRequest::Update { name, read_only, volumes, ports } => {
+            let changes = SettingsUpdate { read_only, volumes, ports };
+            let container_rebuilt = setup::update(&name, changes, egress.ca_cert_pem(), &HostListeners)?;
+            DaemonResponse::Updated { container_rebuilt }
         }
         DaemonRequest::Forget { name } => {
             forget(egress, running, &name);

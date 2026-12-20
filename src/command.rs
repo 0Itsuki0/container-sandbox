@@ -113,6 +113,47 @@ pub(crate) enum Command {
     Prune,
     /// List sandboxes
     Ls,
+    /// Show a sandbox's configuration
+    #[command(after_help = "Example:\n  container-sandbox inspect api")]
+    Inspect {
+        /// The sandbox's name, as shown by ls
+        name: String,
+    },
+    /// Change a sandbox's workspace access, volumes or ports
+    #[command(
+        long_about = "Change a sandbox's workspace access, volumes or ports. Each replaces the sandbox's own \
+            as a whole; what isn't given is kept.\n\n\
+            The workspace's access and the volumes are built into its container: changing them rebuilds \
+            it, losing what was installed in it. Ports apply from its next start.\n\n\
+            A running sandbox isn't changed: stop it first, or use --force.",
+        after_help = "Examples:\n  container-sandbox update api -p 8080:3000\n  container-sandbox update api --ro -v ~/data\n  container-sandbox update api --no-ports"
+    )]
+    #[command(group = clap::ArgGroup::new("change").required(true).multiple(true))]
+    Update {
+        /// The sandbox's name, as shown by ls
+        name: String,
+        /// Mount the workspace read-only
+        #[arg(short, long, group = "change", conflicts_with = "rw")]
+        ro: bool,
+        /// Mount the workspace read-write
+        #[arg(long, group = "change")]
+        rw: bool,
+        /// The volumes, replacing its own: HOST[:TARGET][:ro] or NAME:TARGET[:ro]
+        #[arg(short, long, value_name = "VOLUME", group = "change", conflicts_with = "no_volumes")]
+        volume: Vec<Volume>,
+        /// No volumes
+        #[arg(long, group = "change")]
+        no_volumes: bool,
+        /// The ports, replacing its own: [HOST_IP:]HOST_PORT:CONTAINER_PORT
+        #[arg(short, long, value_name = "PORTS", group = "change", conflicts_with = "no_ports")]
+        publish: Vec<PortMapping>,
+        /// No ports
+        #[arg(long, group = "change")]
+        no_ports: bool,
+        /// Update the sandbox even if it is running
+        #[arg(short, long)]
+        force: bool,
+    },
     /// Manage the daemon
     #[command(long_about = "Manage the sandbox daemon.\n\n\
         The other commands start it automatically when they need it; it exits when idle.")]

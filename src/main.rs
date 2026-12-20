@@ -27,6 +27,13 @@ fn main() -> Result<()> {
         }
         Command::Prune => sandbox_process::prune()?,
         Command::Ls => sandbox_process::ls()?,
+        Command::Inspect { name } => sandbox_process::inspect(&name)?,
+        Command::Update { name, ro, rw, volume, no_volumes, publish, no_ports, force } => {
+            let read_only = (ro || rw).then_some(ro);
+            let volumes = (no_volumes || !volume.is_empty()).then_some(volume);
+            let ports = (no_ports || !publish.is_empty()).then_some(publish);
+            sandbox_process::update(&name, read_only, volumes, ports, force)?
+        }
     }
     // ensure!(
     //     cli.from.agent != cli.to.agent,
