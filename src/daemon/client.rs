@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow};
 
-use super::{Reply, Request, launchd};
+use super::{DaemonReply, DaemonRequest, launchd};
 use crate::paths;
 
 /// One CLI command's connection to the daemon, until `close_session`.
@@ -16,12 +16,12 @@ pub struct Session {
 }
 
 /// Send `request` over `connection`; returns the session and the daemon's reply.
-pub fn open_session(mut connection: UnixStream, request: &Request) -> Result<(Session, Reply)> {
+pub fn open_session(mut connection: UnixStream, request: &DaemonRequest) -> Result<(Session, DaemonReply)> {
     writeln!(connection, "{}", serde_json::to_string(request)?)?;
     let mut line = String::new();
     BufReader::new(&connection).read_line(&mut line)?;
     match serde_json::from_str(&line).context("no reply from the daemon")? {
-        Reply::Error(error) => Err(anyhow!(error)),
+        DaemonReply::Error(error) => Err(anyhow!(error)),
         reply => Ok((Session { connection }, reply)),
     }
 }
@@ -50,28 +50,24 @@ pub fn start_daemon() -> Result<()> {
 /// The next command starts the daemon again.
 /// A sandbox running a detached task refuses it (nothing stopped) unless `force`: it would lose the task.
 pub fn stop_daemon(force: bool) -> Result<()> {
-    if launchd::status()?.pid.is_none() {
+    if launchd::pid()?.is_none() {
         return Ok(());
     }
-    let (session, _) = open_session(connect_to_daemon()?, &Request::StopAll { force })?;
+    let (session, _) = open_session(connect_to_daemon()?, &DaemonRequest::StopAll { force })?;
     close_session(session);
     launchd::kill()
 }
 
 pub struct DaemonStatus {
-    /// Its job is set up.
-    pub registered: bool,
-    /// Running, as this process.
+    /// Its process, while it runs.
     pub pid: Option<u32>,
     pub socket: PathBuf,
     pub log: PathBuf,
 }
 
 pub fn daemon_status() -> Result<DaemonStatus> {
-    let job = launchd::status()?;
     Ok(DaemonStatus {
-        registered: job.registered,
-        pid: job.pid,
+        pid: launchd::pid()?,
         socket: paths::daemon_socket()?,
         log: paths::daemon_log()?,
     })

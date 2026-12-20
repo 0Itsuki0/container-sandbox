@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use super::sandbox::{Sandboxes, Workspace};
-use super::{OPEN_URL_PORT, PROXY_PORT, Reply, Request, launchd, open_url};
+use super::{OPEN_URL_PORT, PROXY_PORT, DaemonReply, DaemonRequest, launchd, open_url};
 use crate::egress::Egress;
 use crate::paths;
 
@@ -101,7 +101,7 @@ fn serve_connection(sandboxes: &Sandboxes, connection: UnixStream) -> Result<()>
     reader.read_line(&mut line)?;
     let reply = match handle_request(sandboxes, serde_json::from_str(&line)?) {
         Ok(reply) => reply,
-        Err(error) => Reply::Error(format!("{error:#}")),
+        Err(error) => DaemonReply::Error(format!("{error:#}")),
     };
     writeln!(&connection, "{}", serde_json::to_string(&reply)?)?;
     // Blocks until the CLI is done (or killed).
@@ -109,9 +109,9 @@ fn serve_connection(sandboxes: &Sandboxes, connection: UnixStream) -> Result<()>
     Ok(())
 }
 
-fn handle_request(sandboxes: &Sandboxes, request: Request) -> Result<Reply> {
+fn handle_request(sandboxes: &Sandboxes, request: DaemonRequest) -> Result<DaemonReply> {
     Ok(match request {
-        Request::Run {
+        DaemonRequest::PrepareRun {
             name,
             agent,
             api_key,
@@ -132,24 +132,24 @@ fn handle_request(sandboxes: &Sandboxes, request: Request) -> Result<Reply> {
                 detach.as_deref(),
                 &workspace,
             )?;
-            Reply::Run { id, running }
+            DaemonReply::RunPrepared { id, running }
         }
-        Request::Stop { id } => {
+        DaemonRequest::Stop { id } => {
             sandboxes.stop(&id)?;
-            Reply::Done
+            DaemonReply::Done
         }
-        Request::StopAll { force } => {
+        DaemonRequest::StopAll { force } => {
             sandboxes.stop_all(force)?;
-            Reply::Done
+            DaemonReply::Done
         }
-        Request::Rm { id } => {
+        DaemonRequest::Rm { id } => {
             sandboxes.rm(&id)?;
-            Reply::Done
+            DaemonReply::Done
         }
-        Request::Prune => {
+        DaemonRequest::Prune => {
             sandboxes.prune()?;
-            Reply::Done
+            DaemonReply::Done
         }
-        Request::Ls => Reply::Ls(sandboxes.ls()?),
+        DaemonRequest::List => DaemonReply::Sandboxes(sandboxes.ls()?),
     })
 }

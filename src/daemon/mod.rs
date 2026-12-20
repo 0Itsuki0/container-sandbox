@@ -14,7 +14,10 @@ mod open_url;
 mod sandbox;
 mod service;
 
+use std::fmt;
 use std::path::PathBuf;
+
+use chrono::{DateTime, Utc};
 
 use serde::{Deserialize, Serialize};
 
@@ -30,11 +33,11 @@ const PROXY_PORT: u16 = 3128;
 const OPEN_URL_PORT: u16 = 3129;
 
 #[derive(Serialize, Deserialize)]
-pub enum Request {
-    /// Create sandbox `name` (or a new uuid) if missing, and write its `start.sh`.
+pub enum DaemonRequest {
+    /// Create sandbox `name` (or a new uuid) if missing, and write its `start.sh`; the CLI starts it.
     /// `detach`: the task for a headless run. `workspace`: mounted at the same path.
     /// `config_home`: the agent's host config dir, chosen by the CLI.
-    Run {
+    PrepareRun {
         name: Option<String>,
         agent: String,
         api_key: Option<String>,
@@ -50,14 +53,14 @@ pub enum Request {
     Rm { id: String },
     /// `rm` every stopped sandbox.
     Prune,
-    Ls,
+    List,
 }
 
 #[derive(Serialize, Deserialize)]
-pub enum Reply {
+pub enum DaemonReply {
     /// Ready to `container start`. `running`: already running (a detached task).
-    Run { id: String, running: bool },
-    Ls(Vec<SandboxStatus>),
+    RunPrepared { id: String, running: bool },
+    Sandboxes(Vec<SandboxStatus>),
     Done,
     Error(String),
 }
@@ -66,9 +69,33 @@ pub enum Reply {
 pub struct SandboxStatus {
     pub id: String,
     pub agent: String,
-    pub state: String,
-    pub created: String,
-    pub workspace: String,
+    pub state: ContainerState,
+    pub created: DateTime<Utc>,
+    pub workspace: PathBuf,
     pub read_only: bool,
-    pub config_home: String,
+    pub config_home: PathBuf,
+}
+
+/// A sandbox container's state, as `container` reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContainerState {
+    Running,
+    Stopping,
+    Stopped,
+    /// Any other state `container` reports.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl fmt::Display for ContainerState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Running => "running",
+            Self::Stopping => "stopping",
+            Self::Stopped => "stopped",
+            Self::Unknown => "unknown",
+        })
+    }
 }

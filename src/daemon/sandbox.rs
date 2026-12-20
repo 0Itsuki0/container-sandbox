@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 
-use super::{OPEN_URL_PORT, PROXY_PORT, SandboxStatus, mirror};
+use super::{ContainerState, OPEN_URL_PORT, PROXY_PORT, SandboxStatus, mirror};
 use crate::agent::{self, Mount, StartMode};
 use crate::egress::{Egress, Subnet};
 use crate::paths;
@@ -95,11 +95,11 @@ impl Sandboxes {
                     sandbox.agent
                 );
                 // Mounts are fixed when the container is created.
-                let path = workspace.path.display().to_string();
                 ensure!(
-                    sandbox.workspace == path,
-                    "sandbox {id} is for {}, not {path}",
-                    sandbox.workspace
+                    sandbox.workspace == workspace.path,
+                    "sandbox {id} is for {}, not {}",
+                    sandbox.workspace.display(),
+                    workspace.path.display()
                 );
                 ensure!(
                     sandbox.read_only == workspace.read_only,
@@ -110,10 +110,9 @@ impl Sandboxes {
             }
             None => self.create(&id, agent, workspace)?,
         };
-        let config_home = workspace.config_home.display().to_string();
-        if sandbox.config_home != config_home {
+        if sandbox.config_home != workspace.config_home {
             // The CLI chose to switch: the last session lives under the old home.
-            sandbox.config_home = config_home;
+            sandbox.config_home = workspace.config_home.clone();
             sandbox.session_id = None;
             registry::add(sandbox.clone())?;
             // The old home's settings must not linger in the mirror.
@@ -121,7 +120,7 @@ impl Sandboxes {
         }
         // A fresh provider each run: this run's API key, or the OAuth one from Keychain.
         let provider = self.add_route(&id, agent, api_key)?;
-        let running = container_states()?.get(&id).is_some_and(|state| state == "running");
+        let running = container_states()?.get(&id).is_some_and(|state| *state == ContainerState::Running);
 
         if detach.is_some() {
             ensure!(!running, "sandbox {id} is running");
@@ -191,7 +190,7 @@ impl Sandboxes {
         let states = container_states()?;
         let running: Vec<Sandbox> = registry::list()?
             .into_iter()
-            .filter(|sandbox| states.get(&sandbox.id).is_some_and(|state| state == "running"))
+            .filter(|sandbox| states.get(&sandbox.id).is_some_and(|state| *state == ContainerState::Running))
             .collect();
         let detached: Vec<&str> = running
             .iter()
@@ -227,7 +226,7 @@ impl Sandboxes {
             let states = container_states()?;
             registry::list()?
                 .into_iter()
-                .filter(|sandbox| states.get(&sandbox.id).is_none_or(|state| state != "running"))
+                .filter(|sandbox| states.get(&sandbox.id).is_none_or(|state| *state != ContainerState::Running))
                 .map(|sandbox| sandbox.id)
                 .collect()
         };
@@ -244,7 +243,7 @@ impl Sandboxes {
         Ok(registry::list()?
             .into_iter()
             .map(|sandbox| SandboxStatus {
-                state: states.get(&sandbox.id).cloned().unwrap_or_default(),
+                state: states.get(&sandbox.id).copied().unwrap_or_default(),
                 id: sandbox.id,
                 agent: sandbox.agent,
                 created: sandbox.created,
@@ -259,7 +258,7 @@ impl Sandboxes {
         let states = container_states()?;
         Ok(registry::list()?
             .iter()
-            .any(|sandbox| states.get(&sandbox.id).is_some_and(|state| state == "running")))
+            .any(|sandbox| states.get(&sandbox.id).is_some_and(|state| *state == ContainerState::Running)))
     }
 
     fn find(&self, id: &str) -> Result<Option<Sandbox>> {
@@ -280,11 +279,11 @@ impl Sandboxes {
                 id: id.to_owned(),
                 agent: agent.to_owned(),
                 image: image.to_owned(),
-                created: chrono::Utc::now().to_rfc3339(),
+                created: chrono::Utc::now(),
                 session_id: None,
-                workspace: workspace.path.display().to_string(),
+                workspace: workspace.path.clone(),
                 read_only: workspace.read_only,
-                config_home: workspace.config_home.display().to_string(),
+                config_home: workspace.config_home.clone(),
                 // Set by the run that follows.
                 detached: false,
             };
@@ -417,10 +416,9 @@ fn create_container(
 /// The settings of `sandbox`'s config home to share; none for one made before it was kept.
 fn setting_mounts(sandbox: &Sandbox) -> Vec<Mount> {
     match agent::get(&sandbox.agent, None) {
-        Some(provider) if !sandbox.config_home.is_empty() => provider.setting_mounts(
-            Path::new(&sandbox.config_home),
-            Path::new(&sandbox.workspace),
-        ),
+        Some(provider) if !sandbox.config_home.as_os_str().is_empty() => {
+            provider.setting_mounts(&sandbox.config_home, &sandbox.workspace)
+        }
         _ => Vec::new(),
     }
 }
@@ -509,11 +507,11 @@ fn network_subnet_and_gateway(network: &str) -> Result<(Subnet, Ipv4Addr)> {
     Ok((network.status.ipv4_subnet.parse()?, network.status.ipv4_gateway))
 }
 
-/// Every container's state (`running`, `stopped`, …), by id.
-fn container_states() -> Result<HashMap<String, String>> {
+/// Every container's state, by id.
+fn container_states() -> Result<HashMap<String, ContainerState>> {
     #[derive(Deserialize)]
     struct Status {
-        state: String,
+        state: ContainerState,
     }
     #[derive(Deserialize)]
     struct Container {

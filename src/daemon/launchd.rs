@@ -26,14 +26,6 @@ unsafe extern "C" {
     fn free(pointer: *mut c_void);
 }
 
-/// The job as launchd sees it.
-pub(super) struct JobStatus {
-    /// Registered with launchd.
-    pub(super) registered: bool,
-    /// The daemon's pid, while it runs.
-    pub(super) pid: Option<u32>,
-}
-
 /// Start the daemon now, even with no connection.
 pub(super) fn kickstart() -> Result<()> {
     launchctl(&["kickstart", &target()])
@@ -44,18 +36,15 @@ pub(super) fn kill() -> Result<()> {
     launchctl(&["kill", "SIGTERM", &target()])
 }
 
-pub(super) fn status() -> Result<JobStatus> {
+/// The running daemon's pid; `None` when it isn't running.
+pub(super) fn pid() -> Result<Option<u32>> {
     let output = Command::new("launchctl")
         .args(["print", &target()])
         .stdin(Stdio::null())
         .output()?;
-    let pid = String::from_utf8_lossy(&output.stdout)
+    Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
-        .find_map(|line| line.trim().strip_prefix("pid = ")?.parse().ok());
-    Ok(JobStatus {
-        registered: output.status.success(),
-        pid,
-    })
+        .find_map(|line| line.trim().strip_prefix("pid = ")?.parse().ok()))
 }
 
 /// Write the plist and bootstrap the job, unless it's already registered as this binary.

@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use command::{Command, DaemonCommand};
 use container_sandbox::agent;
-use container_sandbox::daemon::{self, Reply, Request};
+use container_sandbox::daemon::{self, DaemonReply, DaemonRequest};
 
 mod command;
 
@@ -23,9 +23,9 @@ fn main() -> Result<()> {
             DaemonCommand::Run => daemon::run()?,
         },
         Command::Run { agent, name, detach, ro } => run(agent, name, detach, ro)?,
-        Command::Stop { id } => send_request(Request::Stop { id })?,
-        Command::Rm { id } => send_request(Request::Rm { id })?,
-        Command::Prune => send_request(Request::Prune)?,
+        Command::Stop { id } => send_request(DaemonRequest::Stop { id })?,
+        Command::Rm { id } => send_request(DaemonRequest::Rm { id })?,
+        Command::Prune => send_request(DaemonRequest::Prune)?,
         Command::Ls => ls()?,
     }
     // ensure!(
@@ -69,7 +69,7 @@ fn run(agent: String, name: Option<String>, detach: Option<String>, read_only: b
     {
         config_home = choose_config_home(id, &old, config_home)?;
     }
-    let mut request = Request::Run {
+    let mut request = DaemonRequest::PrepareRun {
         name,
         agent,
         api_key,
@@ -79,7 +79,7 @@ fn run(agent: String, name: Option<String>, detach: Option<String>, read_only: b
         config_home,
     };
     let (session, reply) = daemon::open_session(daemon::connect_to_daemon()?, &request)?;
-    let Reply::Run { id, running } = reply else {
+    let DaemonReply::RunPrepared { id, running } = reply else {
         bail!("unexpected reply from the daemon");
     };
 
@@ -104,7 +104,7 @@ fn run(agent: String, name: Option<String>, detach: Option<String>, read_only: b
         run_container(&["stop", &id])?;
         // Prepared again now that it's stopped: the sandbox is attached from here on.
         daemon::close_session(session);
-        if let Request::Run { name, .. } = &mut request {
+        if let DaemonRequest::PrepareRun { name, .. } = &mut request {
             *name = Some(id.clone());
         }
         session = daemon::open_session(daemon::connect_to_daemon()?, &request)?.0;
@@ -125,24 +125,28 @@ fn run(agent: String, name: Option<String>, detach: Option<String>, read_only: b
     Ok(())
 }
 
-fn send_request(request: Request) -> Result<()> {
+fn send_request(request: DaemonRequest) -> Result<()> {
     let (session, _) = daemon::open_session(daemon::connect_to_daemon()?, &request)?;
     daemon::close_session(session);
     Ok(())
 }
 
 fn ls() -> Result<()> {
-    let (session, reply) = daemon::open_session(daemon::connect_to_daemon()?, &Request::Ls)?;
+    let (session, reply) = daemon::open_session(daemon::connect_to_daemon()?, &DaemonRequest::List)?;
     daemon::close_session(session);
-    let Reply::Ls(sandboxes) = reply else {
+    let DaemonReply::Sandboxes(sandboxes) = reply else {
         bail!("unexpected reply from the daemon");
     };
-    println!("{:<38} {:<8} {:<9} {:<34} WORKSPACE", "SANDBOX", "AGENT", "STATUS", "CREATED");
+    println!("{:<38} {:<8} {:<9} {:<17} WORKSPACE", "SANDBOX", "AGENT", "STATUS", "CREATED");
     for sandbox in sandboxes {
         let mode = if sandbox.read_only { " (ro)" } else { "" };
         println!(
-            "{:<38} {:<8} {:<9} {:<34} {}{mode}",
-            sandbox.id, sandbox.agent, sandbox.state, sandbox.created, sandbox.workspace
+            "{:<38} {:<8} {:<9} {:<17} {}{mode}",
+            sandbox.id,
+            sandbox.agent,
+            sandbox.state.to_string(),
+            sandbox.created.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string(),
+            sandbox.workspace.display()
         );
     }
     Ok(())
@@ -164,8 +168,7 @@ fn print_daemon_status() -> Result<()> {
     let status = daemon::daemon_status()?;
     let state = match status.pid {
         Some(pid) => format!("● running (pid {pid})"),
-        None if status.registered => "○ stopped (starts when a command needs it)".to_owned(),
-        None => "○ not set up (the first command sets it up)".to_owned(),
+        None => "○ stopped".to_owned(),
     };
     println!("Status:  {state}");
     println!("Socket:  {}", status.socket.display());
@@ -175,15 +178,15 @@ fn print_daemon_status() -> Result<()> {
 
 /// Sandbox `id`'s config home in the registry; `None` for a new sandbox, or one made before it was kept.
 fn registered_config_home(id: &str) -> Result<Option<PathBuf>> {
-    let (session, reply) = daemon::open_session(daemon::connect_to_daemon()?, &Request::Ls)?;
+    let (session, reply) = daemon::open_session(daemon::connect_to_daemon()?, &DaemonRequest::List)?;
     daemon::close_session(session);
-    let Reply::Ls(sandboxes) = reply else {
+    let DaemonReply::Sandboxes(sandboxes) = reply else {
         bail!("unexpected reply from the daemon");
     };
     Ok(sandboxes
         .into_iter()
-        .find(|sandbox| sandbox.id == id && !sandbox.config_home.is_empty())
-        .map(|sandbox| PathBuf::from(sandbox.config_home)))
+        .find(|sandbox| sandbox.id == id && !sandbox.config_home.as_os_str().is_empty())
+        .map(|sandbox| sandbox.config_home))
 }
 
 /// The config home for this run of sandbox `id`: its own (`old`) vs this shell's (`new`).

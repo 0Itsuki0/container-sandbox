@@ -1,7 +1,9 @@
 //! Every sandbox, running or stopped, in `~/Library/Application Support/container-sandbox/sandboxes.json`.
 //! Written by the daemon only.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -14,17 +16,16 @@ pub(crate) struct Sandbox {
     pub(crate) id: String,
     pub(crate) agent: String,
     pub(crate) image: String,
-    /// RFC 3339.
-    pub(crate) created: String,
+    pub(crate) created: DateTime<Utc>,
     /// The last detached run's session, resumed by the next attached run.
     pub(crate) session_id: Option<String>,
     /// The host directory mounted at the same path in the container.
-    pub(crate) workspace: String,
+    pub(crate) workspace: PathBuf,
     pub(crate) read_only: bool,
     /// The agent's host config dir the sandbox uses (Claude: `CLAUDE_CONFIG_DIR` / `~/.claude`).
     /// Empty for sandboxes made before it was kept.
     #[serde(default)]
-    pub(crate) config_home: String,
+    pub(crate) config_home: PathBuf,
     /// Its last start was `--detach`: while running, it's working on a detached task.
     #[serde(default)]
     pub(crate) detached: bool,
