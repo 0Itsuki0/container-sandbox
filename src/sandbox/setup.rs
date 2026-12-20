@@ -68,17 +68,20 @@ pub(crate) struct Prepared {
     pub(crate) subnet: Subnet,
     /// Its published ports, for this run.
     pub(crate) ports: Vec<PortMapping>,
+    /// Removed when this run's agent exits by itself (`run --rm`).
+    pub(crate) remove_after_run: bool,
 }
 
-/// Create sandbox `name` (or a new uuid) if missing, its container if missing, and write its
-/// scripts for this run, for `provider` (this run's credential). `ca_pem`: the proxy's CA.
+/// Create sandbox `name` (or a new uuid) if missing, with `ports`, `volumes` and the workspace's
+/// access (they count only then), its container if missing, and write its scripts for this run, for `provider` (this run's credential). `ca_pem`: the proxy's CA.
 pub(crate) fn prepare(
     name: Option<String>,
     agent: &str,
     provider: &dyn AgentProvider,
     detach_task: Option<&str>,
-    ports: Option<&[PortMapping]>,
+    ports: &[PortMapping],
     volumes: &[Volume],
+    remove_after_run: bool,
     workspace: &Workspace,
     ca_pem: &str,
     services: &dyn HostServices,
@@ -95,18 +98,10 @@ pub(crate) fn prepare(
                 sandbox.workspace.display(),
                 workspace.path.display()
             );
-            ensure!(
-                sandbox.read_only == workspace.read_only,
-                "sandbox {name} mounts its workspace {}",
-                if sandbox.read_only { "read-only (--ro)" } else { "read-write (no --ro)" }
-            );
-            ensure!(
-                volumes.is_empty() || sandbox.volumes == volumes,
-                "sandbox {name}'s volumes are fixed when it's created: run it without -v, or rm it first"
-            );
+            // `--ro`, ports and volumes count only when it's created: its own are used (the CLI warns).
             (sandbox, false)
         }
-        None => match create(&name, agent, provider, volumes, workspace, ca_pem, services) {
+        None => match create(&name, agent, provider, ports, volumes, workspace, ca_pem, services) {
             Ok(sandbox) => (sandbox, true),
             // Nothing of it was recorded: neither is its lock.
             Err(error) => {
@@ -123,13 +118,6 @@ pub(crate) fn prepare(
         // The old home's settings must not linger in the mirror.
         let _ = std::fs::remove_dir_all(paths::read_only_mirror_dir(&name)?);
     }
-    // Given: they replace the sandbox's; not given: its own are kept.
-    if let Some(ports) = ports
-        && sandbox.ports != ports
-    {
-        sandbox.ports = ports.to_vec();
-        registry::add(sandbox.clone())?;
-    }
     if !created {
         ensure_network(&name)?;
         ensure_container(&mut sandbox, provider.image(), ca_pem, services)?;
@@ -137,6 +125,11 @@ pub(crate) fn prepare(
     let running = container_states()?.get(&sandbox.container_id) == Some(&ContainerState::Running);
     if detach_task.is_some() {
         ensure!(!running, "sandbox {name} is running");
+    }
+    // For the run this prepares; a running one keeps its own run's.
+    if !running && sandbox.remove_after_run != remove_after_run {
+        sandbox.remove_after_run = remove_after_run;
+        registry::add(sandbox.clone())?;
     }
     // A run resumes the sandbox's last session, attached or detached, whatever mode that ran
     // in, if it's there to resume (a task that failed early wrote none; it may have been deleted).
@@ -167,7 +160,14 @@ pub(crate) fn prepare(
         services.run_agent_lines(&format!("{CONTAINER_MOUNT_DIR}/{AGENT_SCRIPT}"))
     );
     std::fs::write(dir.join(START_SCRIPT), start_script)?;
-    Ok(Prepared { name, container_id: sandbox.container_id, running, subnet, ports: sandbox.ports })
+    Ok(Prepared {
+        name,
+        container_id: sandbox.container_id,
+        running,
+        subnet,
+        ports: sandbox.ports,
+        remove_after_run: sandbox.remove_after_run,
+    })
 }
 
 /// Give every sandbox `ca_pem` (a new daemon's proxy CA) and the current helpers.
@@ -222,6 +222,7 @@ fn create(
     name: &str,
     agent: &str,
     provider: &dyn AgentProvider,
+    ports: &[PortMapping],
     volumes: &[Volume],
     workspace: &Workspace,
     ca_pem: &str,
@@ -238,8 +239,9 @@ fn create(
         workspace: workspace.path.clone(),
         read_only: workspace.read_only,
         config_home: workspace.config_home.clone(),
-        ports: Vec::new(),
+        ports: ports.to_vec(),
         volumes: volumes.to_vec(),
+        remove_after_run: false,
     };
     for volume in volumes {
         ensure_target_is_free(&volume.target, &workspace.path)?;

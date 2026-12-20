@@ -3,11 +3,13 @@
 //! once none runs), and a detached run started with `--notify` shows a notification.
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::thread;
 
 use super::http::{read_request, respond};
 use super::{quote_for_applescript, run_applescript};
 use crate::daemon::daemon_process::RunningSandboxes;
 use crate::egress::Egress;
+use crate::sandbox::sandbox_process;
 use crate::shell::quote;
 
 /// The listener's port.
@@ -30,10 +32,18 @@ pub(super) fn serve(bind: SocketAddr, egress: &Egress, running: &RunningSandboxe
             .ok()
             .and_then(|request| String::from_utf8(request.body).ok()?.trim().parse::<i32>().ok());
         respond(&mut stream, "200 OK", "text/plain", b"");
-        // No longer running; notify only if asked (a stop asked for removed it first).
-        let removed = running.lock().unwrap().remove(&sandbox_name);
-        if removed.is_some_and(|sandbox| sandbox.notify_on_exit) {
+        // No longer running; notify or remove only if asked (a stop asked for removed it first).
+        let Some(ended) = running.lock().unwrap().remove(&sandbox_name) else { continue };
+        if ended.notify_on_exit {
             notify(&sandbox_name, code);
+        }
+        if ended.remove_after_run {
+            // Its own thread: `rm` stops the container, which is exiting, and waits for that.
+            thread::spawn(move || {
+                if let Err(error) = sandbox_process::rm(&[sandbox_name.clone()], true) {
+                    eprintln!("removing {sandbox_name} after its run (--rm) failed: {error:#}");
+                }
+            });
         }
     }
 }

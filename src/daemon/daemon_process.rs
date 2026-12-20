@@ -38,6 +38,8 @@ pub(super) type RunningSandboxes = Mutex<HashMap<String, RunningSandbox>>;
 
 pub(super) struct RunningSandbox {
     pub(super) notify_on_exit: bool,
+    /// `run --rm`: removed when its agent exits by itself.
+    pub(super) remove_after_run: bool,
     /// Its published ports; they stop when this entry is removed.
     _port_relays: Vec<PortRelay>,
 }
@@ -145,7 +147,12 @@ pub fn run() -> Result<()> {
             eprintln!("ports of {}: {error:#}", sandbox.name);
             Vec::new()
         });
-        already_running.insert(sandbox.name, RunningSandbox { notify_on_exit: false, _port_relays: port_relays });
+        let entry = RunningSandbox {
+            notify_on_exit: false,
+            remove_after_run: sandbox.remove_after_run,
+            _port_relays: port_relays,
+        };
+        already_running.insert(sandbox.name, entry);
     }
     let running: Arc<RunningSandboxes> = Arc::new(Mutex::new(already_running));
     host_listeners::start(&egress, &running);
@@ -227,6 +234,7 @@ fn handle_request(
             notify_on_exit,
             ports,
             volumes,
+            remove_after_run,
             workspace,
             read_only,
             config_home,
@@ -240,8 +248,9 @@ fn handle_request(
                 &agent,
                 provider.as_ref(),
                 detach_task.as_deref(),
-                ports.as_deref(),
+                &ports,
                 &volumes,
+                remove_after_run,
                 &workspace,
                 egress.ca_cert_pem(),
                 &HostListeners,
@@ -254,6 +263,7 @@ fn handle_request(
                 let port_relays = start_port_relays(&prepared.ports, &prepared.container_id)?;
                 let entry = RunningSandbox {
                     notify_on_exit: detach_task.is_some() && notify_on_exit,
+                    remove_after_run: prepared.remove_after_run,
                     _port_relays: port_relays,
                 };
                 running.lock().unwrap().insert(prepared.name.clone(), entry);

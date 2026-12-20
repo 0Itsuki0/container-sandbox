@@ -41,6 +41,10 @@ pub(crate) struct Sandbox {
     /// The user's mounts (`-v`), fixed when it was created; also when its container is recreated.
     #[serde(default)]
     pub(crate) volumes: Vec<Volume>,
+    /// Set by `run --rm` for the run in progress: removed when its agent exits by itself (a stop
+    /// asked for keeps it). Kept here, not only in the daemon: a restarted daemon still knows.
+    #[serde(default)]
+    pub(crate) remove_after_run: bool,
 }
 
 /// Sandbox `name`, if there is one.

@@ -110,6 +110,20 @@ impl FromStr for Volume {
     }
 }
 
+impl fmt::Display for Volume {
+    /// As given to `-v`, the target left out when it's the host path.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.host_path_at_same_path() {
+            Some(path) => write!(f, "{}", path.display())?,
+            None => write!(f, "{}", self.container_argument().trim_end_matches(":ro"))?,
+        }
+        if self.read_only {
+            f.write_str(":ro")?;
+        }
+        Ok(())
+    }
+}
+
 impl Volume {
     /// With its host path made absolute, from the current directory: `container create` runs in
     /// the daemon, elsewhere. A target that defaulted to the host path follows it.

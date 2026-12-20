@@ -29,6 +29,7 @@ pub fn run(
     notify_on_exit: bool,
     publish: Vec<PortMapping>,
     volumes: Vec<Volume>,
+    remove_after_run: bool,
     read_only: bool,
 ) -> Result<()> {
     if notify_on_exit && detach_task.is_none() {
@@ -39,10 +40,14 @@ pub fn run(
     let provider = agent::get(&agent, None).with_context(|| format!("unsupported agent: {agent}"))?;
     // From this shell's environment, like `api_key`; compared with the sandbox's own.
     let mut config_home = provider.config_home()?;
+    let volumes: Vec<Volume> = volumes.into_iter().map(Volume::resolved).collect::<Result<_>>()?;
     if let Some(requested_name) = &name
-        && let Some(registered_home) = registered_config_home(requested_name)?
+        && let Some(existing) = registry::find(requested_name)?
     {
-        config_home = choose_config_home(requested_name, &registered_home, config_home)?;
+        warn_creation_settings_ignored(&existing, read_only, &publish, &volumes);
+        if !existing.config_home.as_os_str().is_empty() {
+            config_home = choose_config_home(requested_name, &existing.config_home, config_home)?;
+        }
     }
     let mut request = DaemonRequest::PrepareRun {
         name,
@@ -50,9 +55,9 @@ pub fn run(
         api_key,
         detach_task: detach_task.clone(),
         notify_on_exit: notify_on_exit && detach_task.is_some(),
-        // Given: they replace the sandbox's ports; not given: its own are kept.
-        ports: (!publish.is_empty()).then_some(publish),
-        volumes: volumes.into_iter().map(Volume::resolved).collect::<Result<_>>()?,
+        ports: publish,
+        volumes,
+        remove_after_run,
         workspace,
         read_only,
         config_home,
@@ -61,6 +66,9 @@ pub fn run(
     let DaemonResponse::RunPrepared { name, mut container_id, running } = response else {
         bail!("unexpected response from the daemon");
     };
+    if let Some(sandbox) = registry::find(&name)? {
+        print_configuration(&sandbox);
+    }
 
     if detach_task.is_some() {
         let started = run_container(&["start", &container_id]).map(|_| ());
@@ -104,48 +112,69 @@ pub fn run(
     Ok(())
 }
 
+/// `--ro`, `-p` and `-v` count only when `run` creates a sandbox: for `existing`, say which given
+/// ones differ from its own, which are used.
+fn warn_creation_settings_ignored(existing: &Sandbox, read_only: bool, ports: &[PortMapping], volumes: &[Volume]) {
+    let name = &existing.name;
+    if read_only && !existing.read_only {
+        eprintln!("warning: {name} was created read-write; ignoring --ro (rm it to change)");
+    }
+    if !ports.is_empty() && ports != existing.ports {
+        eprintln!("warning: {name} was created with ports [{}]; ignoring -p (rm it to change)", ports_text(&existing.ports));
+    }
+    if !volumes.is_empty() && volumes != existing.volumes {
+        eprintln!("warning: {name} was created with volumes [{}]; ignoring -v (rm it to change)", volumes_text(&existing.volumes));
+    }
+}
+
+/// The sandbox's configuration, before its container starts.
+fn print_configuration(sandbox: &Sandbox) {
+    let access = if sandbox.read_only { "ro" } else { "rw" };
+    println!("sandbox {}", sandbox.name);
+    println!("  workspace {} ({access})", sandbox.workspace.display());
+    println!("  ports     {}", or_none(ports_text(&sandbox.ports)));
+    println!("  volumes   {}", or_none(volumes_text(&sandbox.volumes)));
+    if sandbox.remove_after_run {
+        println!("  removed   when its agent exits (--rm)");
+    }
+}
+
+fn ports_text(ports: &[PortMapping]) -> String {
+    ports.iter().map(PortMapping::to_string).collect::<Vec<_>>().join(", ")
+}
+
+fn volumes_text(volumes: &[Volume]) -> String {
+    volumes.iter().map(Volume::to_string).collect::<Vec<_>>().join(", ")
+}
+
+fn or_none(text: String) -> String {
+    if text.is_empty() { "none".to_owned() } else { text }
+}
+
 /// Every sandbox, running or stopped, read from the registry and `container`: no daemon.
 pub fn ls() -> Result<()> {
     println!(
-        "{:<38} {:<8} {:<9} {:<38} {:<17} {:<6} {:<24} WORKSPACE",
-        "NAME", "AGENT", "STATUS", "SESSION", "CREATED", "ACCESS", "PORTS"
+        "{:<38} {:<8} {:<9} {:<38} {:<17} {:<6} {:<24} {:<32} WORKSPACE",
+        "NAME", "AGENT", "STATUS", "SESSION", "CREATED", "ACCESS", "PORTS", "VOLUMES"
     );
     let states = container_states()?;
     for sandbox in registry::list()? {
         // No container: stopped; the next `run` creates it.
         let state = states.get(&sandbox.container_id).copied().unwrap_or(ContainerState::Stopped);
-        let ports: Vec<String> = sandbox.ports.iter().map(PortMapping::to_string).collect();
         println!(
-            "{:<38} {:<8} {:<9} {:<38} {:<17} {:<6} {:<24} {}",
+            "{:<38} {:<8} {:<9} {:<38} {:<17} {:<6} {:<24} {:<32} {}",
             sandbox.name,
             sandbox.agent,
             state.to_string(),
             sandbox.session_id,
             sandbox.created.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string(),
             if sandbox.read_only { "ro" } else { "rw" },
-            ports.join(", "),
+            ports_text(&sandbox.ports),
+            volumes_text(&sandbox.volumes),
             sandbox.workspace.display()
         );
     }
     Ok(())
-}
-
-/// Replace sandbox `name`'s published ports. Read when a run starts: a running sandbox gets them
-/// from its next start.
-pub fn set_ports(name: &str, ports: &[PortMapping]) -> Result<()> {
-    let _sandbox_lock = lock::acquire(name)?;
-    let mut sandbox = registry::find(name)?.ok_or_else(|| anyhow!("no sandbox {name}"))?;
-    sandbox.ports = ports.to_vec();
-    registry::add(sandbox.clone())?;
-    if container_states()?.get(&sandbox.container_id) == Some(&ContainerState::Running) {
-        eprintln!("note: {name} is running; its ports change from its next start");
-    }
-    Ok(())
-}
-
-/// Remove sandbox `name`'s published ports, from its next start.
-pub fn clear_ports(name: &str) -> Result<()> {
-    set_ports(name, &[])
 }
 
 /// Stop sandbox `name`'s container, if it runs. Its state is kept; the next `run` resumes it.
@@ -272,13 +301,6 @@ fn stop_if_running(sandbox: &Sandbox) -> Result<()> {
         run_container(&["stop", &sandbox.container_id])?;
     }
     Ok(())
-}
-
-/// Sandbox `name`'s config home in the registry; `None` for a new sandbox, or one made before it was kept.
-fn registered_config_home(name: &str) -> Result<Option<PathBuf>> {
-    Ok(registry::find(name)?
-        .map(|sandbox| sandbox.config_home)
-        .filter(|config_home| !config_home.as_os_str().is_empty()))
 }
 
 /// The config home for this run of sandbox `name`: its recorded one (`registered_home`) vs this shell's (`shell_home`).

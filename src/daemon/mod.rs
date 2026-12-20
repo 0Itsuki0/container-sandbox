@@ -36,11 +36,12 @@ pub enum DaemonRequest {
         api_key: Option<String>,
         detach_task: Option<String>,
         notify_on_exit: bool,
-        /// Replaces the sandbox's published ports; `None` keeps them.
-        ports: Option<Vec<PortMapping>>,
-        /// The user's mounts, resolved. For a new sandbox; an existing one must have the same, or none
-        /// given.
+        /// For a new sandbox, like `read_only`: an existing one keeps its own.
+        ports: Vec<PortMapping>,
+        /// The user's mounts, resolved. For a new sandbox, like `ports`.
         volumes: Vec<Volume>,
+        /// Remove the sandbox when this run's agent exits by itself (`run --rm`).
+        remove_after_run: bool,
         workspace: PathBuf,
         read_only: bool,
         config_home: PathBuf,
