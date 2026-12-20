@@ -85,10 +85,10 @@ pub(crate) enum Command {
         /// The sandbox's name, as shown by ls
         name: String,
     },
-    /// Remove sandboxes, or all of them, and the images only they used
+    /// Remove sandboxes, or all of them
     #[command(
-        long_about = "Remove sandboxes and their stored credentials, then delete the images their \
-            containers used that no container uses any more.\n\n\
+        long_about = "Remove sandboxes and their stored credentials. Their images stay, so the next \
+            run doesn't download them again; prune deletes them.\n\n\
             Kept: the workspace, and the agent's sessions on this Mac.\n\n\
             While a sandbox to remove is running, nothing is removed: that would lose its work in \
             progress. --force stops and removes it.",
@@ -105,11 +105,11 @@ pub(crate) enum Command {
         #[arg(short, long)]
         force: bool,
     },
-    /// Remove all stopped sandboxes, and the images only they used
-    #[command(long_about = "Remove all stopped sandboxes, as rm does for each, then delete the images \
-        their containers used that no container uses any more.\n\n\
-        Running sandboxes are left alone; so are images nothing of ours used. Kept: their workspaces, \
-        and the agent's sessions on this Mac.")]
+    /// Remove all stopped sandboxes, and the agents' images no container uses
+    #[command(long_about = "Remove all stopped sandboxes, as rm does for each, then delete the agents' \
+        images that no container uses any more.\n\n\
+        Running sandboxes are left alone; so are images that aren't an agent's. Kept: their \
+        workspaces, and the agent's sessions on this Mac.")]
     Prune,
     /// List sandboxes
     Ls,

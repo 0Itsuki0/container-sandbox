@@ -107,6 +107,11 @@ pub(super) fn container_states() -> Result<HashMap<String, ContainerState>> {
         .collect())
 }
 
+/// Whether image `reference` is on this Mac.
+pub(super) fn image_exists(reference: &str) -> bool {
+    run_container(&["image", "inspect", reference]).is_ok()
+}
+
 /// The image references every container uses, ours or not.
 pub(super) fn images_in_use() -> Result<HashSet<String>> {
     #[derive(Deserialize)]

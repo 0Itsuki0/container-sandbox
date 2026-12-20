@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use super::container::{
-    ContainerState, container_image, container_states, images_in_use, network_name, run_container,
-    start_attached,
+    ContainerState, container_image, container_states, image_exists, images_in_use, network_name,
+    run_container, start_attached,
 };
 use super::lock;
 use super::registry::{self, Sandbox};
@@ -200,9 +200,8 @@ pub(crate) fn running_sandboxes() -> Result<Vec<Sandbox>> {
         .collect())
 }
 
-/// Remove sandboxes `names`: their containers, networks, credentials, files, registry entries; then
-/// the images their containers used that no container uses any more (ours or not). Other unused
-/// images are left alone.
+/// Remove sandboxes `names`: their containers, networks, credentials, files, registry entries. Not
+/// their images, like `container rm`: the next `run` doesn't download them again.
 /// All or nothing: refused, removing nothing, if one doesn't exist, or one is running unless
 /// `force` (that would lose its work in progress).
 pub fn rm(names: &[String], force: bool) -> Result<()> {
@@ -228,18 +227,9 @@ pub fn rm(names: &[String], force: bool) -> Result<()> {
     if !force {
         ensure_none_running(&sandboxes)?;
     }
-    let mut images = BTreeSet::new();
-    for sandbox in &sandboxes {
-        images.extend(container_image(&sandbox.container_id)?);
-    }
     for (sandbox, sandbox_lock) in sandboxes.iter().zip(sandbox_locks) {
         remove_sandbox(sandbox)?;
         sandbox_lock.delete_file()?;
-    }
-    let in_use = images_in_use()?;
-    for image in images.iter().filter(|image| !in_use.contains(*image)) {
-        run_container(&["image", "rm", image])?;
-        println!("deleted image {image}");
     }
     Ok(())
 }
@@ -265,8 +255,9 @@ fn ensure_none_running(sandboxes: &[Sandbox]) -> Result<()> {
     Ok(())
 }
 
-/// `rm` every sandbox that isn't running, with or without a container (and so the images only
-/// they used). A sandbox started meanwhile fails it, removing nothing, like `rm`.
+/// `rm` every sandbox that isn't running, with or without a container (a sandbox started
+/// meanwhile fails it, removing nothing, like `rm`); then delete the agents' images no container
+/// uses any more, ours or not. Other images are left alone.
 pub fn prune() -> Result<()> {
     let states = container_states()?;
     let stopped: Vec<String> = registry::list()?
@@ -274,7 +265,17 @@ pub fn prune() -> Result<()> {
         .filter(|sandbox| states.get(&sandbox.container_id) != Some(&ContainerState::Running))
         .map(|sandbox| sandbox.name)
         .collect();
-    rm(&stopped, false)
+    rm(&stopped, false)?;
+    // Checked first: `container image rm` deletes an image a container still uses (tested).
+    let in_use = images_in_use()?;
+    let agent_images: BTreeSet<&str> = agent::ALL.iter().map(|(_, new)| new(None).image()).collect();
+    for image in agent_images {
+        if !in_use.contains(image) && image_exists(image) {
+            run_container(&["image", "rm", image])?;
+            println!("deleted image {image}");
+        }
+    }
+    Ok(())
 }
 
 /// Under `sandbox`'s lock.
