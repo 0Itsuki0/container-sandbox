@@ -18,6 +18,7 @@ use http::Uri;
 use super::http::{read_request, respond};
 use super::write_executable;
 use crate::egress::Egress;
+use crate::sandbox::registry;
 
 /// The listener's port, next to the proxy's.
 pub(super) const PORT: u16 = 3129;
@@ -58,7 +59,7 @@ pub(super) fn serve(bind: SocketAddr, egress: &Egress) {
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         // Only registered sandboxes.
-        let Some(sandbox_id) = stream.peer_addr().ok().and_then(|peer| egress.sandbox_of(peer.ip()))
+        let Some(sandbox_name) = stream.peer_addr().ok().and_then(|peer| egress.sandbox_of(peer.ip()))
         else {
             continue;
         };
@@ -75,7 +76,7 @@ pub(super) fn serve(bind: SocketAddr, egress: &Egress) {
                 if let Some(port) = localhost_callback_port(&url) {
                     match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
                         Ok(listener) => {
-                            thread::spawn(move || forward_callback(listener, &sandbox_id, port));
+                            thread::spawn(move || forward_callback(listener, &sandbox_name, port));
                         }
                         Err(error) => eprintln!("open-url: cannot forward callback port {port}: {error}"),
                     }
@@ -138,7 +139,7 @@ fn percent_decode(text: &str) -> Option<String> {
 }
 
 /// Bridge each connection to the Mac's `127.0.0.1:port` into the sandbox, for `CALLBACK_FORWARD_DURATION`.
-fn forward_callback(listener: TcpListener, sandbox_id: &str, port: u16) {
+fn forward_callback(listener: TcpListener, sandbox_name: &str, port: u16) {
     if listener.set_nonblocking(true).is_err() {
         return;
     }
@@ -146,9 +147,9 @@ fn forward_callback(listener: TcpListener, sandbox_id: &str, port: u16) {
     while Instant::now() < deadline {
         match listener.accept() {
             Ok((stream, _)) => {
-                let sandbox_id = sandbox_id.to_owned();
+                let sandbox_name = sandbox_name.to_owned();
                 thread::spawn(move || {
-                    if let Err(error) = bridge_into_sandbox(&sandbox_id, port, stream) {
+                    if let Err(error) = bridge_into_sandbox(&sandbox_name, port, stream) {
                         eprintln!("open-url: callback forward failed: {error:#}");
                     }
                 });
@@ -163,13 +164,16 @@ fn forward_callback(listener: TcpListener, sandbox_id: &str, port: u16) {
 
 /// One connection, into the sandbox's own `127.0.0.1:port`: the agent's callback server listens
 /// on its loopback only, so `container exec` + bash's `/dev/tcp` is the way in.
-fn bridge_into_sandbox(sandbox_id: &str, port: u16, stream: TcpStream) -> Result<()> {
+fn bridge_into_sandbox(sandbox_name: &str, port: u16, stream: TcpStream) -> Result<()> {
     stream.set_nonblocking(false)?;
+    let container_id = registry::find(sandbox_name)?
+        .with_context(|| format!("no sandbox {sandbox_name}"))?
+        .container_id;
     // fd 4 = our stdin: bash gives a background command /dev/null otherwise.
     // Foreground copies server → us and exits when the server closes, which ends the exec.
     let script = format!("exec 3<>/dev/tcp/127.0.0.1/{port} 4<&0; cat <&4 >&3 & cat <&3");
     let mut child = Command::new("container")
-        .args(["exec", "-i", sandbox_id, "bash", "-c", &script])
+        .args(["exec", "-i", &container_id, "bash", "-c", &script])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

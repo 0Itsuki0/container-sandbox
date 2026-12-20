@@ -16,9 +16,9 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, ensure};
 
 use super::http::{read_request, respond};
-use super::write_executable;
+use super::{quote_for_applescript, write_executable};
 use crate::egress::Egress;
-use crate::registry;
+use crate::sandbox::registry;
 
 /// The listener's port.
 pub(super) const PORT: u16 = 3131;
@@ -54,23 +54,23 @@ pub(super) fn serve(bind: SocketAddr, egress: &Egress) {
     };
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
-        let Some(sandbox_id) = stream.peer_addr().ok().and_then(|peer| egress.sandbox_of(peer.ip()))
+        let Some(sandbox_name) = stream.peer_addr().ok().and_then(|peer| egress.sandbox_of(peer.ip()))
         else {
             continue;
         };
-        if let Err(error) = handle_file_request(&mut stream, &sandbox_id) {
-            eprintln!("file requests from {sandbox_id} failed: {error:#}");
+        if let Err(error) = handle_file_request(&mut stream, &sandbox_name) {
+            eprintln!("file requests from {sandbox_name} failed: {error:#}");
             respond(&mut stream, "500 Internal Server Error", "text/plain", b"");
         }
     }
 }
 
-fn handle_file_request(stream: &mut TcpStream, sandbox_id: &str) -> Result<()> {
+fn handle_file_request(stream: &mut TcpStream, sandbox_name: &str) -> Result<()> {
     let request = read_request(stream, MAX_REQUEST_BYTES)?;
     let requested = String::from_utf8(request.body)?;
     let workspace = registry::list()?
         .into_iter()
-        .find(|sandbox| sandbox.id == sandbox_id)
+        .find(|sandbox| sandbox.name == sandbox_name)
         .map(|sandbox| sandbox.workspace)
         .context("sandbox not in the registry")?;
     // Inside the workspace, the container has them; a missing one was deleted there on purpose.
@@ -81,7 +81,7 @@ fn handle_file_request(stream: &mut TcpStream, sandbox_id: &str) -> Result<()> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    if paths.is_empty() || !ask_user_permission(sandbox_id, &paths)? {
+    if paths.is_empty() || !ask_user_permission(sandbox_name, &paths)? {
         respond(stream, "200 OK", "application/x-tar", b"");
         return Ok(());
     }
@@ -91,10 +91,10 @@ fn handle_file_request(stream: &mut TcpStream, sandbox_id: &str) -> Result<()> {
 }
 
 /// Ask on the Mac. Unanswered within `DIALOG_TIMEOUT_SECONDS`: denied.
-fn ask_user_permission(sandbox_id: &str, paths: &[PathBuf]) -> Result<bool> {
+fn ask_user_permission(sandbox_name: &str, paths: &[PathBuf]) -> Result<bool> {
     let list: Vec<String> = paths.iter().map(|path| path.display().to_string()).collect();
     let message = format!(
-        "Sandbox {sandbox_id} asks for these files from this Mac:\n\n{}\n\nCopy them into the sandbox?",
+        "Sandbox {sandbox_name} asks for these files from this Mac:\n\n{}\n\nCopy them into the sandbox?",
         list.join("\n")
     );
     let script = format!(
@@ -109,10 +109,6 @@ fn ask_user_permission(sandbox_id: &str, paths: &[PathBuf]) -> Result<bool> {
         .output()?;
     let dialog_result = String::from_utf8_lossy(&output.stdout);
     Ok(dialog_result.contains("button returned:Allow") && !dialog_result.contains("gave up:true"))
-}
-
-fn quote_for_applescript(text: &str) -> String {
-    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// Bytes under `path`, symlinks not followed.
@@ -143,14 +139,4 @@ fn send_archive(stream: &mut TcpStream, paths: &[PathBuf]) -> Result<()> {
     io::copy(&mut tar.stdout.take().context("no stdout")?, stream)?;
     tar.wait()?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quotes_for_applescript() {
-        assert_eq!(quote_for_applescript(r#"a "b" \c"#), r#""a \"b\" \\c""#);
-    }
 }

@@ -55,6 +55,9 @@ pub(crate) enum Command {
         /// Work on TASK in the background instead of attaching
         #[arg(long, value_name = "TASK")]
         detach: Option<String>,
+        /// With --detach: show a notification when the task ends
+        #[arg(long)]
+        notify: bool,
         /// Mount the workspace read-only (fixed when the sandbox is created)
         #[arg(long)]
         ro: bool,
@@ -62,12 +65,12 @@ pub(crate) enum Command {
     /// Stop a sandbox without removing it
     #[command(
         long_about = "Stop a sandbox without removing it.\n\n\
-            Its state is kept: run it again (run AGENT --name ID) to continue.",
+            Its state is kept: run it again (run AGENT --name NAME) to continue.",
         after_help = "Example:\n  container-sandbox stop api"
     )]
     Stop {
-        /// The sandbox's name or UUID, as shown by ls
-        id: String,
+        /// The sandbox's name, as shown by ls
+        name: String,
     },
     /// Remove a sandbox
     #[command(
@@ -76,8 +79,8 @@ pub(crate) enum Command {
         after_help = "Example:\n  container-sandbox rm api"
     )]
     Rm {
-        /// The sandbox's name or UUID, as shown by ls
-        id: String,
+        /// The sandbox's name, as shown by ls
+        name: String,
     },
     /// Remove all stopped sandboxes
     #[command(long_about = "Remove all stopped sandboxes, as rm does for each.\n\n\

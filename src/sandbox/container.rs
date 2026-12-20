@@ -1,0 +1,95 @@
+//! Apple's `container` CLI, as the daemon and the CLI use it.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+/// A sandbox container's state, as `container` reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContainerState {
+    Running,
+    Stopping,
+    Stopped,
+    /// Any other state `container` reports.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl fmt::Display for ContainerState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Running => "running",
+            Self::Stopping => "stopping",
+            Self::Stopped => "stopped",
+            Self::Unknown => "unknown",
+        })
+    }
+}
+
+/// Sandbox `name`'s network: `--internal`, it reaches only the host.
+pub(super) fn network_name(name: &str) -> String {
+    format!("container-sandbox-{name}")
+}
+
+/// Container `id`'s image reference (`docker.io/sbx/claude:latest`), or `None` if there's no such container.
+pub(super) fn container_image(id: &str) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct Image {
+        reference: String,
+    }
+    #[derive(Deserialize)]
+    struct Configuration {
+        image: Image,
+    }
+    #[derive(Deserialize)]
+    struct Container {
+        configuration: Configuration,
+    }
+    // Fails when there's no such container.
+    let Ok(output) = run_container(&["inspect", id]) else {
+        return Ok(None);
+    };
+    let containers: Vec<Container> = serde_json::from_str(&output)?;
+    Ok(containers.into_iter().next().map(|container| container.configuration.image.reference))
+}
+
+/// Every container's state, by id.
+pub(super) fn container_states() -> Result<HashMap<String, ContainerState>> {
+    #[derive(Deserialize)]
+    struct Status {
+        state: ContainerState,
+    }
+    #[derive(Deserialize)]
+    struct Container {
+        id: String,
+        status: Status,
+    }
+    let containers: Vec<Container> =
+        serde_json::from_str(&run_container(&["ls", "-a", "--format", "json"])?)?;
+    Ok(containers
+        .into_iter()
+        .map(|container| (container.id, container.status.state))
+        .collect())
+}
+
+/// Run `container args…`, returning its stdout.
+pub(super) fn run_container(args: &[&str]) -> Result<String> {
+    let output = Command::new("container")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .context("failed to run `container`")?;
+    if !output.status.success() {
+        bail!(
+            "`container {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}

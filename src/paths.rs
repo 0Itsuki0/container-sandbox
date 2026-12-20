@@ -42,3 +42,13 @@ pub(crate) fn mount_sources_dir(id: &str) -> Result<PathBuf> {
 pub(crate) fn registry_file() -> Result<PathBuf> {
     Ok(app_dir()?.join("sandboxes.json"))
 }
+
+/// Locked while `sandboxes.json` is changed (by `registry`).
+pub(crate) fn registry_lock_file() -> Result<PathBuf> {
+    Ok(app_dir()?.join("sandboxes.lock"))
+}
+
+/// Locked while sandbox `name` is changed (`sandbox_lock`). Outside its folders: `rm` deletes those.
+pub(crate) fn sandbox_lock_file(name: &str) -> Result<PathBuf> {
+    Ok(app_dir()?.join("locks").join(format!("{name}.lock")))
+}

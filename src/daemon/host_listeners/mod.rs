@@ -5,8 +5,10 @@
 //! - `open_url`: opening a URL in the Mac's browser (and a login's callback)
 //! - `clipboard`: the Mac's clipboard (images in, text out)
 //! - `file_requests`: files from the Mac a prompt names
+//! - `agent_exits`: the agent's exit, reported by `start.sh`
 //! - `http`: the minimal HTTP they all speak
 
+mod agent_exits;
 mod clipboard;
 mod file_requests;
 mod http;
@@ -21,10 +23,13 @@ use std::thread;
 
 use anyhow::Result;
 
+use super::daemon_process::RunningSandboxes;
 use crate::egress::Egress;
+use crate::sandbox::setup::HostServices;
 
 /// Start every listener, each on its own thread, on all interfaces: the sandbox networks' gateways.
-pub(super) fn start(egress: &Arc<Egress>) {
+/// `running`: followed by the agent-exit listener.
+pub(super) fn start(egress: &Arc<Egress>, running: &Arc<RunningSandboxes>) {
     let any = Ipv4Addr::UNSPECIFIED;
     let listeners: [(u16, fn(SocketAddr, &Egress)); 3] = [
         (open_url::PORT, open_url::serve),
@@ -35,27 +40,52 @@ pub(super) fn start(egress: &Arc<Egress>) {
         let egress = egress.clone();
         thread::spawn(move || serve(SocketAddr::from((any, port)), &egress));
     }
+    let (egress, running) = (egress.clone(), running.clone());
+    thread::spawn(move || agent_exits::serve(SocketAddr::from((any, agent_exits::PORT)), &egress, &running));
 }
 
-/// Write every feature's helpers into a sandbox's `bin` dir, `bin` on the host.
-pub(super) fn write_helpers(bin: &Path) -> Result<()> {
-    open_url::write_helpers(bin)?;
-    clipboard::write_helpers(bin)?;
-    file_requests::write_helpers(bin)
+/// The listeners' side in every sandbox, for `sandbox::setup`.
+pub(super) struct HostListeners;
+
+impl HostServices for HostListeners {
+    fn write_helpers(&self, bin: &Path) -> Result<()> {
+        open_url::write_helpers(bin)?;
+        clipboard::write_helpers(bin)?;
+        file_requests::write_helpers(bin)
+    }
+
+    fn container_env(&self, gateway: Ipv4Addr, bin_in_container: &str) -> Vec<String> {
+        open_url::container_env(gateway, bin_in_container)
+    }
+
+    fn start_script_lines(&self, gateway: Ipv4Addr, bin_in_container: &str) -> String {
+        clipboard::start_script_lines(gateway)
+            + &file_requests::start_script_lines(gateway, bin_in_container)
+            + &agent_exits::start_script_lines(gateway)
+    }
+
+    fn run_agent_lines(&self, agent_script: &str) -> String {
+        agent_exits::run_agent_lines(agent_script)
+    }
 }
 
-/// The container's environment, set at `container create`. `bin_in_container`: the `bin` dir there.
-pub(super) fn container_env(gateway: Ipv4Addr, bin_in_container: &str) -> Vec<String> {
-    open_url::container_env(gateway, bin_in_container)
-}
-
-/// `start.sh` lines, run before the agent at every start.
-pub(super) fn start_script_lines(gateway: Ipv4Addr, bin_in_container: &str) -> String {
-    clipboard::start_script_lines(gateway) + &file_requests::start_script_lines(gateway, bin_in_container)
+/// `text` as an AppleScript string literal.
+fn quote_for_applescript(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 fn write_executable(path: &Path, content: &str) -> Result<()> {
     std::fs::write(path, content)?;
     std::fs::set_permissions(path, Permissions::from_mode(0o755))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_for_applescript() {
+        assert_eq!(quote_for_applescript(r#"a "b" \c"#), r#""a \"b\" \\c""#);
+    }
 }

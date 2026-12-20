@@ -3,6 +3,7 @@
 //! host listeners, and keeps settings synced. It exits once no connection is open and no sandbox
 //! container runs, for `IDLE_EXIT`.
 
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr};
 use std::os::unix::net::UnixStream;
@@ -11,21 +12,27 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 
-use super::sandbox::{Sandboxes, Workspace};
-use super::{DaemonRequest, DaemonResponse, PROXY_PORT, host_listeners, launchd};
-use crate::egress::Egress;
+use super::host_listeners::{self, HostListeners};
+use super::{DaemonRequest, DaemonResponse, launchd};
+use crate::agent;
+use crate::egress::{Egress, PROXY_PORT};
 use crate::paths;
+use crate::sandbox::commands;
+use crate::sandbox::setup::{self, Workspace};
 
 /// How long the daemon stays with no connection and no running sandbox before exiting:
 /// lets a relaunch reuse it, and ends a daemon that started but never got a request.
 const IDLE_EXIT: Duration = Duration::from_secs(2);
 const ACCEPT_POLL: Duration = Duration::from_millis(50);
-/// How often an idle daemon asks `container` whether a sandbox still runs.
-const RUNNING_CHECK: Duration = Duration::from_secs(2);
 /// How often the host's read-only settings are checked for changes.
 const SETTINGS_SYNC: Duration = Duration::from_secs(1);
+
+/// The running sandboxes, and whether to notify when their agent exits (a detached run with
+/// `--notify`). Added when a start is prepared, removed when its agent's exit is reported or a stop
+/// is asked for. Followed, not polled: the daemon exits once it's empty.
+pub(super) type RunningSandboxes = Mutex<HashMap<String, bool>>;
 
 /// One CLI command's connection to the daemon, until `close_session`.
 pub struct Session {
@@ -75,6 +82,18 @@ pub fn stop_daemon(force: bool) -> Result<()> {
     launchd::kill()
 }
 
+/// Tell the daemon, if it runs, to forget sandbox `name` (`DaemonRequest::Forget`); it isn't started
+/// for this: not running, it holds nothing of the sandbox.
+pub fn forget_sandbox(name: &str) -> Result<()> {
+    if launchd::pid()?.is_none() {
+        return Ok(());
+    }
+    let (session, _) =
+        open_session(connect_to_daemon()?, &DaemonRequest::Forget { name: name.to_owned() })?;
+    close_session(session);
+    Ok(())
+}
+
 pub struct DaemonStatus {
     /// Its process, while it runs.
     pub pid: Option<u32>,
@@ -104,31 +123,28 @@ pub fn run() -> Result<()> {
 
     let any = Ipv4Addr::UNSPECIFIED;
     let egress = Arc::new(Egress::start(SocketAddr::from((any, PROXY_PORT)))?);
-    let sandboxes = Arc::new(Sandboxes::load(egress.clone())?);
-    host_listeners::start(&egress);
-    {
-        let sandboxes = sandboxes.clone();
-        thread::spawn(move || {
-            loop {
-                thread::sleep(SETTINGS_SYNC);
-                sandboxes.mirror_all_read_only_settings();
-            }
-        });
-    }
+    // No proxy routes and no Keychain reads here: a sandbox gets its route when it's run.
+    setup::refresh_ca_and_helpers(egress.ca_cert_pem(), &HostListeners)?;
+    // Once, at start: sandboxes already running (this daemon replaced one) keep it up.
+    let running: Arc<RunningSandboxes> = Arc::new(Mutex::new(
+        commands::running()?.into_iter().map(|sandbox| (sandbox.name, false)).collect(),
+    ));
+    host_listeners::start(&egress, &running);
+    thread::spawn(|| {
+        loop {
+            thread::sleep(SETTINGS_SYNC);
+            setup::mirror_all_read_only_settings();
+        }
+    });
 
     let open = Arc::new(Mutex::new(0usize));
     let mut idle_since = Instant::now();
-    let mut next_check = Instant::now();
     loop {
         match listener.accept() {
-            Ok((connection, _)) => start_connection(&sandboxes, &open, connection)?,
+            Ok((connection, _)) => start_connection(&egress, &running, &open, connection)?,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(ACCEPT_POLL);
-                if Instant::now() < next_check {
-                    continue;
-                }
-                next_check = Instant::now() + RUNNING_CHECK;
-                if *open.lock().unwrap() > 0 || sandboxes.any_running()? {
+                if *open.lock().unwrap() > 0 || !running.lock().unwrap().is_empty() {
                     idle_since = Instant::now();
                     continue;
                 }
@@ -145,16 +161,17 @@ pub fn run() -> Result<()> {
 
 /// Serve `connection` on its own thread, counted in `open` while it lasts.
 fn start_connection(
-    sandboxes: &Arc<Sandboxes>,
+    egress: &Arc<Egress>,
+    running: &Arc<RunningSandboxes>,
     open: &Arc<Mutex<usize>>,
     connection: UnixStream,
 ) -> Result<()> {
     // Accepted from a non-blocking listener: macOS hands it over non-blocking too.
     connection.set_nonblocking(false)?;
     *open.lock().unwrap() += 1;
-    let (sandboxes, open) = (sandboxes.clone(), open.clone());
+    let (egress, running, open) = (egress.clone(), running.clone(), open.clone());
     thread::spawn(move || {
-        if let Err(error) = serve_connection(&sandboxes, connection) {
+        if let Err(error) = serve_connection(&egress, &running, connection) {
             eprintln!("request failed: {error:#}");
         }
         *open.lock().unwrap() -= 1;
@@ -163,11 +180,11 @@ fn start_connection(
 }
 
 /// One request, its response, then wait until the CLI closes the connection.
-fn serve_connection(sandboxes: &Sandboxes, connection: UnixStream) -> Result<()> {
+fn serve_connection(egress: &Egress, running: &RunningSandboxes, connection: UnixStream) -> Result<()> {
     let mut reader = BufReader::new(connection.try_clone()?);
     let mut line = String::new();
     reader.read_line(&mut line)?;
-    let response = match handle_request(sandboxes, serde_json::from_str(&line)?) {
+    let response = match handle_request(egress, running, serde_json::from_str(&line)?) {
         Ok(response) => response,
         Err(error) => DaemonResponse::Error(format!("{error:#}")),
     };
@@ -177,47 +194,74 @@ fn serve_connection(sandboxes: &Sandboxes, connection: UnixStream) -> Result<()>
     Ok(())
 }
 
-fn handle_request(sandboxes: &Sandboxes, request: DaemonRequest) -> Result<DaemonResponse> {
+fn handle_request(
+    egress: &Egress,
+    running: &RunningSandboxes,
+    request: DaemonRequest,
+) -> Result<DaemonResponse> {
     Ok(match request {
         DaemonRequest::PrepareRun {
             name,
             agent,
             api_key,
             detach,
+            notify_on_exit,
             workspace,
             read_only,
             config_home,
         } => {
-            let workspace = Workspace {
-                path: workspace,
-                read_only,
-                config_home,
-            };
-            let (id, running) = sandboxes.prepare_run(
+            let workspace = Workspace { path: workspace, read_only, config_home };
+            // A fresh provider each run: this run's API key, or the OAuth one from Keychain.
+            let provider = agent::get(&agent, api_key.as_deref())
+                .with_context(|| format!("unsupported agent: {agent}"))?;
+            let prepared = setup::prepare(
                 name,
                 &agent,
-                api_key.as_deref(),
+                provider.as_ref(),
                 detach.as_deref(),
                 &workspace,
+                egress.ca_cert_pem(),
+                &HostListeners,
             )?;
-            DaemonResponse::RunPrepared { id, running }
-        }
-        DaemonRequest::Stop { id } => {
-            sandboxes.stop(&id)?;
-            DaemonResponse::Done
+            // Its proxy route, with this run's credential.
+            egress.remove(&prepared.name);
+            egress.add(&prepared.name, prepared.subnet, vec![provider])?;
+            // A running one is still running its earlier start: this prepared none.
+            if !prepared.running {
+                let notify = detach.is_some() && notify_on_exit;
+                running.lock().unwrap().insert(prepared.name.clone(), notify);
+            }
+            DaemonResponse::RunPrepared {
+                name: prepared.name,
+                container_id: prepared.container_id,
+                running: prepared.running,
+            }
         }
         DaemonRequest::StopAll { force } => {
-            sandboxes.stop_all(force)?;
+            let sandboxes = commands::running()?;
+            if !force && !sandboxes.is_empty() {
+                let names: Vec<&str> = sandboxes.iter().map(|sandbox| sandbox.name.as_str()).collect();
+                bail!(
+                    "running: {}. Nothing stopped; --force stops them, losing their work in progress",
+                    names.join(", ")
+                );
+            }
+            for sandbox in sandboxes {
+                forget(egress, running, &sandbox.name);
+                commands::stop_locked(&sandbox.name)?;
+            }
             DaemonResponse::Done
         }
-        DaemonRequest::Rm { id } => {
-            sandboxes.rm(&id)?;
+        DaemonRequest::Forget { name } => {
+            forget(egress, running, &name);
             DaemonResponse::Done
         }
-        DaemonRequest::Prune => {
-            sandboxes.prune()?;
-            DaemonResponse::Done
-        }
-        DaemonRequest::List => DaemonResponse::Sandboxes(sandboxes.ls()?),
     })
+}
+
+/// Drop what this daemon holds of sandbox `name`: its proxy route and running entry (so its
+/// agent's exit, if reported while it's stopped, doesn't notify).
+fn forget(egress: &Egress, running: &RunningSandboxes, name: &str) {
+    running.lock().unwrap().remove(name);
+    egress.remove(name);
 }
