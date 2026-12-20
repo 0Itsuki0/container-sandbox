@@ -5,11 +5,12 @@
 
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
-use super::container::{ContainerState, container_image, container_states, network_name, run_container};
+use super::container::{
+    ContainerState, container_image, container_states, network_name, run_container, start_attached,
+};
 use super::lock;
 use super::registry::{self, Sandbox};
 use crate::daemon::{self, DaemonRequest, DaemonResponse};
@@ -79,13 +80,7 @@ pub fn run(agent: String, name: Option<String>, detach: Option<String>, notify: 
         };
         container_id = prepared;
     }
-    let status = Process::new("container")
-        .args(["start", "-a", "-i", &container_id])
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .context("failed to run `container`");
+    let status = start_attached(&container_id);
     // Before `process::exit`, which skips destructors.
     daemon::close_session(session);
     let status = status?;

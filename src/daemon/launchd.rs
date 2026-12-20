@@ -32,23 +32,23 @@ unsafe extern "C" {
 
 /// Start the daemon now, even with no connection.
 pub(super) fn kickstart() -> Result<()> {
-    launchctl(&["kickstart", &target()])
+    launchctl(&["kickstart", &target()])?;
+    Ok(())
 }
 
 /// Stop the running daemon.
 pub(super) fn kill() -> Result<()> {
-    launchctl(&["kill", "SIGTERM", &target()])
+    launchctl(&["kill", "SIGTERM", &target()])?;
+    Ok(())
 }
 
 /// The running daemon's pid; `None` when it isn't running.
 pub(super) fn pid() -> Result<Option<u32>> {
-    let output = Command::new("launchctl")
-        .args(["print", &target()])
-        .stdin(Stdio::null())
-        .output()?;
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("pid = ")?.parse().ok()))
+    // Fails when the job isn't registered: not running either.
+    let Ok(job) = launchctl(&["print", &target()]) else {
+        return Ok(None);
+    };
+    Ok(job.lines().find_map(|line| line.trim().strip_prefix("pid = ")?.parse().ok()))
 }
 
 /// Write the plist and bootstrap the job, unless it's already registered as this binary with its
@@ -162,7 +162,8 @@ pub(super) fn listener() -> Result<UnixListener> {
     Ok(unsafe { UnixListener::from_raw_fd(fd) })
 }
 
-fn launchctl(args: &[&str]) -> Result<()> {
+/// Run `launchctl args…`, returning its stdout; failing on a non-zero exit.
+fn launchctl(args: &[&str]) -> Result<String> {
     let output = Command::new("launchctl").args(args).stdin(Stdio::null()).output()?;
     ensure!(
         output.status.success(),
@@ -170,7 +171,7 @@ fn launchctl(args: &[&str]) -> Result<()> {
         args.join(" "),
         String::from_utf8_lossy(&output.stderr).trim()
     );
-    Ok(())
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn xml_escape(text: &str) -> String {

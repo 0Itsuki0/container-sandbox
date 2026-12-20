@@ -9,7 +9,7 @@
 //! - `mirror`: the read-only settings mirror
 
 pub mod commands;
-mod container;
+pub(crate) mod container;
 mod lock;
 mod mirror;
 pub(crate) mod registry;

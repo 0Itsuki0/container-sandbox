@@ -18,6 +18,7 @@ use http::Uri;
 use super::http::{read_request, respond};
 use super::write_executable;
 use crate::egress::Egress;
+use crate::sandbox::container::exec_piped;
 use crate::sandbox::registry;
 
 /// The listener's port, next to the proxy's.
@@ -172,12 +173,7 @@ fn bridge_into_sandbox(sandbox_name: &str, port: u16, stream: TcpStream) -> Resu
     // fd 4 = our stdin: bash gives a background command /dev/null otherwise.
     // Foreground copies server → us and exits when the server closes, which ends the exec.
     let script = format!("exec 3<>/dev/tcp/127.0.0.1/{port} 4<&0; cat <&4 >&3 & cat <&3");
-    let mut child = Command::new("container")
-        .args(["exec", "-i", &container_id, "bash", "-c", &script])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+    let mut child = exec_piped(&container_id, &["bash", "-c", &script])?;
     let (mut to_sandbox, mut from_sandbox) = (
         child.stdin.take().context("no stdin")?,
         child.stdout.take().context("no stdout")?,

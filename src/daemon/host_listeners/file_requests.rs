@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, ensure};
 
 use super::http::{read_request, respond};
-use super::{quote_for_applescript, write_executable};
+use super::{quote_for_applescript, run_applescript, write_executable};
 use crate::egress::Egress;
 use crate::sandbox::registry;
 
@@ -102,11 +102,7 @@ fn ask_user_permission(sandbox_name: &str, paths: &[PathBuf]) -> Result<bool> {
          default button \"Deny\" cancel button \"Deny\" giving up after {DIALOG_TIMEOUT_SECONDS}",
         quote_for_applescript(&message)
     );
-    let output = Command::new("/usr/bin/osascript")
-        .args(["-e", &script])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()?;
+    let output = run_applescript(&script)?;
     let dialog_result = String::from_utf8_lossy(&output.stdout);
     Ok(dialog_result.contains("button returned:Allow") && !dialog_result.contains("gave up:true"))
 }

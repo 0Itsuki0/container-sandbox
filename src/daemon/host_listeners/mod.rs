@@ -15,9 +15,11 @@ mod http;
 mod open_url;
 
 use std::fs::Permissions;
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::thread;
 
@@ -67,6 +69,11 @@ impl HostServices for HostListeners {
     fn run_agent_lines(&self, agent_script: &str) -> String {
         agent_exits::run_agent_lines(agent_script)
     }
+}
+
+/// Run AppleScript `script` (`osascript -e`), its output captured.
+fn run_applescript(script: &str) -> io::Result<Output> {
+    Command::new("/usr/bin/osascript").args(["-e", script]).stdin(Stdio::null()).output()
 }
 
 /// `text` as an AppleScript string literal.

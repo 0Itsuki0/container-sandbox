@@ -1,11 +1,14 @@
-//! Apple's `container` CLI, as the daemon and the CLI use it.
+//! Apple's `container` CLI, as the daemon and the CLI use it: the only place that runs it.
 
 use std::collections::HashMap;
 use std::fmt;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+
+/// The CLI's program name.
+const CONTAINER_CLI: &str = "container";
 
 /// A sandbox container's state, as `container` reports it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,7 +82,7 @@ pub(super) fn container_states() -> Result<HashMap<String, ContainerState>> {
 
 /// Run `container args…`, returning its stdout.
 pub(super) fn run_container(args: &[&str]) -> Result<String> {
-    let output = Command::new("container")
+    let output = Command::new(CONTAINER_CLI)
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -92,4 +95,27 @@ pub(super) fn run_container(args: &[&str]) -> Result<String> {
         );
     }
     Ok(String::from_utf8(output.stdout)?)
+}
+
+/// Start container `id` attached to this terminal (`start -a -i`), until it stops.
+pub(super) fn start_attached(id: &str) -> Result<ExitStatus> {
+    Command::new(CONTAINER_CLI)
+        .args(["start", "-a", "-i", id])
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .context("failed to run `container`")
+}
+
+/// Run `command` in running container `id` (`exec -i`), its stdin and stdout piped to the caller.
+pub(crate) fn exec_piped(id: &str, command: &[&str]) -> Result<Child> {
+    Command::new(CONTAINER_CLI)
+        .args(["exec", "-i", id])
+        .args(command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("failed to run `container`")
 }

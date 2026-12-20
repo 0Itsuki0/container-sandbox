@@ -3,10 +3,9 @@
 //! once none runs), and a detached run started with `--notify` shows a notification.
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-use std::process::{Command, Stdio};
 
 use super::http::{read_request, respond};
-use super::quote_for_applescript;
+use super::{quote_for_applescript, run_applescript};
 use crate::daemon::daemon_process::RunningSandboxes;
 use crate::egress::Egress;
 use crate::shell::quote;
@@ -74,11 +73,7 @@ fn notify(sandbox_name: &str, code: Option<i32>) {
         "display notification {} with title \"container-sandbox\"",
         quote_for_applescript(&message)
     );
-    let output = Command::new("/usr/bin/osascript")
-        .args(["-e", &script])
-        .stdin(Stdio::null())
-        .output();
-    match output {
+    match run_applescript(&script) {
         Ok(output) if output.status.success() => {}
         Ok(output) => eprintln!(
             "notification for {sandbox_name} failed: {}",

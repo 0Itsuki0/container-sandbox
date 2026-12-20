@@ -19,7 +19,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
 use super::http::{read_request, respond};
-use super::write_executable;
+use super::{run_applescript, write_executable};
 use crate::egress::Egress;
 
 /// The listener's port.
@@ -149,11 +149,7 @@ pub(super) fn serve(bind: SocketAddr, egress: &Egress) {
 
 /// The clipboard's image as PNG. Fails when it holds none.
 fn clipboard_png() -> Result<Vec<u8>> {
-    let output = Command::new("/usr/bin/osascript")
-        .args(["-e", "the clipboard as «class PNGf»"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()?;
+    let output = run_applescript("the clipboard as «class PNGf»")?;
     ensure!(output.status.success(), "no image on the clipboard");
     // Printed as `«data PNGf89504E47…»`.
     let text = String::from_utf8(output.stdout)?;
