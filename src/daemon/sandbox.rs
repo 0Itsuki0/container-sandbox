@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 
-use super::{CLIPBOARD_PORT, ContainerState, HOST_PATHS_PORT, OPEN_URL_PORT, PROXY_PORT, SandboxStatus, mirror};
+use super::{CLIPBOARD_PORT, CLIPBOARD_READ_PATH, CLIPBOARD_WRITE_PATH, ContainerState, HOST_PATHS_PORT, OPEN_URL_PORT, PROXY_PORT, SandboxStatus, mirror};
 use crate::agent::{self, Mount, StartMode};
 use crate::egress::{Egress, Subnet};
 use crate::paths;
@@ -24,10 +24,9 @@ use crate::shell::quote;
 /// the Mac clipboard's image for a paste, the Mac clipboard for a copy. Text reads aren't served:
 /// text pastes through the terminal.
 const CLIPBOARD_HELPER: &str = r#"#!/bin/sh
-url="$CONTAINER_SANDBOX_CLIPBOARD"
-image() { curl -sf --noproxy '*' -m 10 -H 'Content-Type: application/json' -d '{"type":"image/png"}' "$url/clipboard"; }
+image() { curl -sf --noproxy '*' -m 10 -H 'Content-Type: application/json' -d '{"type":"image/png"}' "$CLIPBOARD_BRIDGE_PROXY_URL"; }
 types() { [ "$(image | head -c 1 | wc -c)" -gt 0 ] && echo image/png; }
-copy() { curl -sf --noproxy '*' -m 10 -H 'Content-Type: text/plain; charset=utf-8' --data-binary @- "$url/clipboard-write" >/dev/null; }
+copy() { curl -sf --noproxy '*' -m 10 -H 'Content-Type: text/plain; charset=utf-8' --data-binary @- "$CLIPBOARD_BRIDGE_WRITE_PROXY_URL" >/dev/null; }
 read_type() {
   case "$1" in
     TARGETS|list) types || exit 1 ;;
@@ -59,6 +58,20 @@ const HOST_PATHS_HOOK: &str = include_str!("host_paths_hook.py");
 
 /// Where `paths::sandbox_dir(id)` appears in the container.
 const CONTAINER_MOUNT_DIR: &str = "/mnt/container-sandbox";
+/// In `paths::sandbox_dir(id)`, so also under `CONTAINER_MOUNT_DIR`: the container's entrypoint.
+const START_SCRIPT: &str = "start.sh";
+/// In `paths::sandbox_dir(id)`: the egress proxy's CA, trusted by the agent.
+const CA_CERT: &str = "ca.pem";
+/// In `paths::sandbox_dir(id)`: the helpers, first on the agent's `PATH`.
+const BIN_DIR: &str = "bin";
+/// In `BIN_DIR`: `OPEN_URL_HELPER`, under the name programs run to open a URL.
+const OPEN_URL_HELPER_FILE: &str = "xdg-open";
+/// In `BIN_DIR`: `CLIPBOARD_HELPER`; the clipboard tools link to it.
+const CLIPBOARD_HELPER_FILE: &str = "clipboard";
+/// In `BIN_DIR`, linked to `CLIPBOARD_HELPER_FILE`: the tools agents run to read and write the clipboard.
+const CLIPBOARD_TOOLS: [&str; 3] = ["xclip", "wl-paste", "wl-copy"];
+/// In `BIN_DIR`: `HOST_PATHS_HOOK`.
+const HOST_PATHS_HOOK_FILE: &str = "host-paths.py";
 /// Where `paths::read_only_mirror_dir(id)` appears in the container, read-only.
 const CONTAINER_READ_ONLY_SETTINGS_DIR: &str = "/mnt/container-sandbox-settings";
 /// Where each read-write setting's mount source appears in the container, at its path in the config dir.
@@ -187,13 +200,13 @@ impl Sandboxes {
         mirror_read_only_settings(&id, &read_only)?;
         let (_, gateway) = network_subnet_and_gateway(&network_name(&id))?;
         let script = format!(
-            "export PATH={CONTAINER_MOUNT_DIR}/bin:$PATH\n{}{}{}{}",
+            "export PATH={CONTAINER_MOUNT_DIR}/{BIN_DIR}:$PATH\n{}{}{}{}",
             clipboard_setup(gateway),
             host_paths_setup(gateway),
             setting_symlink_lines(provider.config_dir_in_container(), &read_only, &read_write),
             provider.startup_script(&mode, session_id)
         );
-        std::fs::write(paths::sandbox_dir(&id)?.join("start.sh"), script)?;
+        std::fs::write(paths::sandbox_dir(&id)?.join(START_SCRIPT), script)?;
         Ok((id, running))
     }
 
@@ -361,21 +374,21 @@ impl Sandboxes {
 /// The CA and the open-url helper in the sandbox's mounted dir.
 fn write_ca_and_helpers(id: &str, ca_pem: &str) -> Result<()> {
     let dir = paths::sandbox_dir(id)?;
-    std::fs::create_dir_all(dir.join("bin"))?;
-    std::fs::write(dir.join("ca.pem"), ca_pem)?;
-    let helper = dir.join("bin/xdg-open");
-    std::fs::write(&helper, OPEN_URL_HELPER)?;
-    std::fs::set_permissions(helper, Permissions::from_mode(0o755))?;
-    let clipboard = dir.join("bin/clipboard");
-    std::fs::write(&clipboard, CLIPBOARD_HELPER)?;
-    std::fs::set_permissions(&clipboard, Permissions::from_mode(0o755))?;
-    let hook = dir.join("bin/host-paths.py");
-    std::fs::write(&hook, HOST_PATHS_HOOK)?;
-    std::fs::set_permissions(&hook, Permissions::from_mode(0o755))?;
-    for name in ["xclip", "wl-paste", "wl-copy"] {
-        let link = dir.join("bin").join(name);
+    let bin = dir.join(BIN_DIR);
+    std::fs::create_dir_all(&bin)?;
+    std::fs::write(dir.join(CA_CERT), ca_pem)?;
+    for (file, content) in [
+        (OPEN_URL_HELPER_FILE, OPEN_URL_HELPER),
+        (CLIPBOARD_HELPER_FILE, CLIPBOARD_HELPER),
+        (HOST_PATHS_HOOK_FILE, HOST_PATHS_HOOK),
+    ] {
+        std::fs::write(bin.join(file), content)?;
+        std::fs::set_permissions(bin.join(file), Permissions::from_mode(0o755))?;
+    }
+    for tool in CLIPBOARD_TOOLS {
+        let link = bin.join(tool);
         let _ = std::fs::remove_file(&link);
-        symlink("clipboard", link)?;
+        symlink(CLIPBOARD_HELPER_FILE, link)?;
     }
     Ok(())
 }
@@ -403,11 +416,11 @@ fn create_container(
         format!("HTTP_PROXY={proxy}"),
         format!("https_proxy={proxy}"),
         format!("http_proxy={proxy}"),
-        format!("NODE_EXTRA_CA_CERTS={CONTAINER_MOUNT_DIR}/ca.pem"),
-        format!("BROWSER={CONTAINER_MOUNT_DIR}/bin/xdg-open"),
+        format!("NODE_EXTRA_CA_CERTS={CONTAINER_MOUNT_DIR}/{CA_CERT}"),
+        format!("BROWSER={CONTAINER_MOUNT_DIR}/{BIN_DIR}/{OPEN_URL_HELPER_FILE}"),
         format!("CONTAINER_SANDBOX_OPEN_URL=http://{gateway}:{OPEN_URL_PORT}"),
     ];
-    let start = format!("{CONTAINER_MOUNT_DIR}/start.sh");
+    let start = format!("{CONTAINER_MOUNT_DIR}/{START_SCRIPT}");
     let mut args = vec!["create", "-t", "-i", "--name", id, "--network", network];
     args.extend(["--cap-drop", "NET_RAW", "-v", &mount]);
     args.extend(["--mount", &workspace_mount, "-w", &path]);
@@ -494,11 +507,11 @@ fn read_only_mirror_path(id: &str, in_config_dir: &Path) -> Result<PathBuf> {
 /// - running `xclip` / `wl-paste` (Claude): the helpers in `bin/`, pointed at the daemon
 /// - natively over Wayland (`arboard`): Docker's `clipboard-bridge`, if the image has it
 fn clipboard_setup(gateway: Ipv4Addr) -> String {
-    let url = format!("http://{gateway}:{CLIPBOARD_PORT}/_sbx");
+    let url = format!("http://{gateway}:{CLIPBOARD_PORT}");
+    // Both read by `clipboard-bridge` and by `CLIPBOARD_HELPER`.
     format!(
-        "export CONTAINER_SANDBOX_CLIPBOARD={url}\n\
+        "export CLIPBOARD_BRIDGE_PROXY_URL={url}{CLIPBOARD_READ_PATH} CLIPBOARD_BRIDGE_WRITE_PROXY_URL={url}{CLIPBOARD_WRITE_PATH}\n\
          export XDG_RUNTIME_DIR=/tmp/xdg-runtime WAYLAND_DISPLAY=wayland-0\n\
-         export CLIPBOARD_BRIDGE_PROXY_URL={url}/clipboard CLIPBOARD_BRIDGE_WRITE_PROXY_URL={url}/clipboard-write\n\
          mkdir -p -m 700 \"$XDG_RUNTIME_DIR\"\n\
          if command -v clipboard-bridge >/dev/null; then clipboard-bridge >/dev/null 2>&1 & fi\n"
     )
@@ -508,7 +521,7 @@ fn clipboard_setup(gateway: Ipv4Addr) -> String {
 fn host_paths_setup(gateway: Ipv4Addr) -> String {
     format!(
         "export CONTAINER_SANDBOX_HOST_PATHS=http://{gateway}:{HOST_PATHS_PORT}/host-paths\n\
-         export CONTAINER_SANDBOX_HOST_PATHS_HOOK={CONTAINER_MOUNT_DIR}/bin/host-paths.py\n"
+         export CONTAINER_SANDBOX_HOST_PATHS_HOOK={CONTAINER_MOUNT_DIR}/{BIN_DIR}/{HOST_PATHS_HOOK_FILE}\n"
     )
 }
 

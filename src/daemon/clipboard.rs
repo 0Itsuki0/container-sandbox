@@ -2,8 +2,7 @@
 //! (github.com/docker/clipboardbridge). Agents read clipboard images natively over Wayland; the bridge
 //! answers them there and fetches the image here. Text pasted in needs none of this: the terminal types it.
 //!
-//! - `POST /_sbx/clipboard` `{"type":"image/png"}` → the clipboard's PNG; empty when it holds none
-//! - `POST /_sbx/clipboard-write` `{"text":…}`, or the text itself as `text/plain` → onto the clipboard
+//! Endpoints: `CLIPBOARD_READ_PATH`, `CLIPBOARD_WRITE_PATH`.
 //!
 //! The container's `xclip` / `wl-paste` / `wl-copy` (written by `sandbox.rs`) use the same endpoints:
 //! Claude reads clipboard images by running those, not over Wayland.
@@ -18,6 +17,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
 use super::host_http::{read_request, respond};
+use super::{CLIPBOARD_READ_PATH, CLIPBOARD_WRITE_PATH};
 use crate::egress::Egress;
 
 /// The bridge's own limit on a copy is 1 MiB of text; JSON escaping can add to that.
@@ -43,7 +43,7 @@ pub(super) fn serve(bind: SocketAddr, egress: &Egress) {
             }
         };
         match request.path.as_str() {
-            "/_sbx/clipboard" => {
+            CLIPBOARD_READ_PATH => {
                 #[derive(Deserialize)]
                 struct Read {
                     r#type: String,
@@ -55,7 +55,7 @@ pub(super) fn serve(bind: SocketAddr, egress: &Egress) {
                     .unwrap_or_default();
                 respond(&mut stream, "200 OK", "image/png", &image);
             }
-            "/_sbx/clipboard-write" => {
+            CLIPBOARD_WRITE_PATH => {
                 #[derive(Deserialize)]
                 struct Write {
                     text: String,

@@ -39,6 +39,11 @@ const OPEN_URL_PORT: u16 = 3129;
 const CLIPBOARD_PORT: u16 = 3130;
 /// The listener for files a prompt names on the Mac.
 const HOST_PATHS_PORT: u16 = 3131;
+/// The clipboard listener's endpoints, as Docker's `clipboard-bridge` calls them.
+/// `{"type":"image/png"}` → the Mac clipboard's PNG, empty when it holds none.
+const CLIPBOARD_READ_PATH: &str = "/_sbx/clipboard";
+/// `{"text":…}`, or the text itself as `text/plain` → onto the Mac clipboard.
+const CLIPBOARD_WRITE_PATH: &str = "/_sbx/clipboard-write";
 
 #[derive(Serialize, Deserialize)]
 pub enum DaemonRequest {

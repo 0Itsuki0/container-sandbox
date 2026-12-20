@@ -15,6 +15,8 @@ use super::{AgentProvider, Mount, StartMode};
 use crate::egress::{Body, BoxFuture, RealCredential, Secret, ServiceAuth, full_body};
 use crate::shell::quote;
 
+/// Claude's OAuth credentials, in its config dir.
+const CREDENTIALS_FILE: &str = ".credentials.json";
 /// Claude asks once whether to use a detected key, like on the host; the proxy sets the real one.
 const PLACEHOLDER_API_KEY: &str = "sk-ant-api03-proxy-managed";
 /// Shared read-only, from the host's `~/.claude`. Read-only because the host's Claude loads them too,
@@ -70,7 +72,7 @@ impl AgentProvider for Claude {
             Some(oauth) => {
                 if let Some(content) = credentials_file(&oauth) {
                     script.push_str(&format!(
-                        "mkdir -p \"{config_dir}\" && cat > \"{config_dir}/.credentials.json\" <<'EOF'\n{content}\nEOF\n"
+                        "mkdir -p \"{config_dir}\" && cat > \"{config_dir}/{CREDENTIALS_FILE}\" <<'EOF'\n{content}\nEOF\n"
                     ));
                 }
             }
@@ -154,7 +156,7 @@ fn project_dir_name(path: &Path) -> String {
         .collect()
 }
 
-/// `.credentials.json` (in the config dir) for an OAuth credential: placeholders, real expiry and scopes.
+/// `CREDENTIALS_FILE` (in the config dir) for an OAuth credential: placeholders, real expiry and scopes.
 fn credentials_file(cred: &RealCredential) -> Option<String> {
     let RealCredential::OAuth { expires_at, scopes, .. } = cred else {
         return None;
@@ -465,9 +467,10 @@ mod tests {
         let claude = new_session(Claude::new(None));
         claude.set_credential(oauth());
         let script = claude.startup_script(&StartMode::Interactive, "s");
-        assert!(script.starts_with(
-            "mkdir -p \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}\" && cat > \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.credentials.json\" <<'EOF'\n"
-        ));
+        let config_dir = claude.config_dir_in_container();
+        assert!(script.starts_with(&format!(
+            "mkdir -p \"{config_dir}\" && cat > \"{config_dir}/{CREDENTIALS_FILE}\" <<'EOF'\n"
+        )));
         assert!(!script.contains("real-access"));
         assert!(script.contains("\nEOF\nexec claude --dangerously-skip-permissions --session-id 's' --settings "));
     }
