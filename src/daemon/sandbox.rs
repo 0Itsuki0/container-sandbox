@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 
-use super::{CLIPBOARD_PORT, ContainerState, OPEN_URL_PORT, PROXY_PORT, SandboxStatus, mirror};
+use super::{CLIPBOARD_PORT, ContainerState, HOST_PATHS_PORT, OPEN_URL_PORT, PROXY_PORT, SandboxStatus, mirror};
 use crate::agent::{self, Mount, StartMode};
 use crate::egress::{Egress, Subnet};
 use crate::paths;
@@ -54,9 +54,12 @@ case "$(basename "$0")" in
 esac
 "#;
 
+/// The agent's prompt hook: files the prompt names on the Mac, copied into the container.
+const HOST_PATHS_HOOK: &str = include_str!("host_paths_hook.py");
+
 /// Where `paths::sandbox_dir(id)` appears in the container.
 const CONTAINER_MOUNT_DIR: &str = "/mnt/container-sandbox";
-/// Where `paths::settings_mirror_dir(id)` appears in the container, read-only.
+/// Where `paths::read_only_mirror_dir(id)` appears in the container, read-only.
 const CONTAINER_SETTINGS_DIR: &str = "/mnt/container-sandbox-settings";
 
 /// Asks the host to open one http(s) URL. Installed as `xdg-open` and set as `BROWSER`.
@@ -97,12 +100,12 @@ impl Sandboxes {
     }
 
     /// Bring every sandbox's mirror up to date with the read-only settings of its config home.
-    pub(super) fn sync_settings(&self) {
+    pub(super) fn mirror_all_read_only_settings(&self) {
         let Ok(sandboxes) = registry::list() else { return };
         for sandbox in sandboxes {
             let read_only: Vec<Mount> =
                 setting_mounts(&sandbox).into_iter().filter(|mount| mount.read_only).collect();
-            if let Err(error) = sync_settings(&sandbox.id, &read_only) {
+            if let Err(error) = mirror_read_only_settings(&sandbox.id, &read_only) {
                 eprintln!("settings sync for {} failed: {error:#}", sandbox.id);
             }
         }
@@ -150,7 +153,7 @@ impl Sandboxes {
             sandbox.session_id = None;
             registry::add(sandbox.clone())?;
             // The old home's settings must not linger in the mirror.
-            let _ = std::fs::remove_dir_all(paths::settings_mirror_dir(&id)?);
+            let _ = std::fs::remove_dir_all(paths::read_only_mirror_dir(&id)?);
         }
         // A fresh provider each run: this run's API key, or the OAuth one from Keychain.
         let provider = self.add_route(&id, agent, api_key)?;
@@ -185,7 +188,7 @@ impl Sandboxes {
             }
         };
         let mode = match detach {
-            Some(prompt) => StartMode::Headless {
+            Some(prompt) => StartMode::Detached {
                 prompt,
                 session_id: &session_id,
             },
@@ -198,13 +201,14 @@ impl Sandboxes {
         };
         let (read_only, read_write): (Vec<Mount>, Vec<Mount>) =
             setting_mounts(&sandbox).into_iter().partition(|mount| mount.read_only);
-        point_links(&id, &read_write)?;
-        sync_settings(&id, &read_only)?;
+        repoint_mount_sources(&id, &read_write)?;
+        mirror_read_only_settings(&id, &read_only)?;
         let (_, gateway) = network_subnet_and_gateway(&network_name(&id))?;
         let script = format!(
-            "export PATH={CONTAINER_MOUNT_DIR}/bin:$PATH\n{}{}{}",
-            clipboard_bridge(gateway),
-            setting_links(&read_only),
+            "export PATH={CONTAINER_MOUNT_DIR}/bin:$PATH\n{}{}{}{}",
+            clipboard_setup(gateway),
+            host_paths_setup(gateway),
+            read_only_setting_symlink_lines(&read_only),
             provider.startup_script(&mode)
         );
         std::fs::write(paths::sandbox_dir(&id)?.join("start.sh"), script)?;
@@ -323,10 +327,10 @@ impl Sandboxes {
                 // Set by the run that follows.
                 detached: false,
             };
-            std::fs::create_dir_all(paths::settings_mirror_dir(id)?)?;
+            std::fs::create_dir_all(paths::read_only_mirror_dir(id)?)?;
             let read_write: Vec<Mount> =
                 setting_mounts(&sandbox).into_iter().filter(|mount| !mount.read_only).collect();
-            point_links(id, &read_write)?;
+            repoint_mount_sources(id, &read_write)?;
             create_container(id, &network, gateway, image, workspace, &read_write)?;
             registry::add(sandbox.clone())?;
             Ok(sandbox)
@@ -335,8 +339,8 @@ impl Sandboxes {
             let _ = run_container(&["rm", id]);
             let _ = run_container(&["network", "delete", &network]);
             let _ = std::fs::remove_dir_all(paths::sandbox_dir(id)?);
-            let _ = std::fs::remove_dir_all(paths::settings_mirror_dir(id)?);
-            let _ = std::fs::remove_dir_all(paths::links_dir(id)?);
+            let _ = std::fs::remove_dir_all(paths::read_only_mirror_dir(id)?);
+            let _ = std::fs::remove_dir_all(paths::mount_sources_dir(id)?);
         }
         created
     }
@@ -376,8 +380,8 @@ impl Sandboxes {
             Egress::delete_credential(&sandbox.id, provider.as_ref())?;
         }
         let _ = std::fs::remove_dir_all(paths::sandbox_dir(&sandbox.id)?);
-        let _ = std::fs::remove_dir_all(paths::settings_mirror_dir(&sandbox.id)?);
-        let _ = std::fs::remove_dir_all(paths::links_dir(&sandbox.id)?);
+        let _ = std::fs::remove_dir_all(paths::read_only_mirror_dir(&sandbox.id)?);
+        let _ = std::fs::remove_dir_all(paths::mount_sources_dir(&sandbox.id)?);
         registry::remove(&sandbox.id)
     }
 }
@@ -393,6 +397,9 @@ fn write_ca_and_helpers(id: &str, ca_pem: &str) -> Result<()> {
     let clipboard = dir.join("bin/clipboard");
     std::fs::write(&clipboard, CLIPBOARD_HELPER)?;
     std::fs::set_permissions(&clipboard, Permissions::from_mode(0o755))?;
+    let hook = dir.join("bin/host-paths.py");
+    std::fs::write(&hook, HOST_PATHS_HOOK)?;
+    std::fs::set_permissions(&hook, Permissions::from_mode(0o755))?;
     for name in ["xclip", "wl-paste", "wl-copy"] {
         let link = dir.join("bin").join(name);
         let _ = std::fs::remove_file(&link);
@@ -432,15 +439,15 @@ fn create_container(
     let mut args = vec!["create", "-t", "-i", "--name", id, "--network", network];
     args.extend(["--cap-drop", "NET_RAW", "-v", &mount]);
     args.extend(["--mount", &workspace_mount, "-w", &path]);
-    // Read-only settings: one mirror folder, linked into place by `start.sh`.
-    // Read-write settings: through the sandbox's links, repointed before each start.
+    // Read-only settings: one mirror folder, symlinked into place by `start.sh`.
+    // Read-write settings: through the sandbox's mount sources, repointed before each start.
     let mut volumes = vec![format!(
         "{}:{CONTAINER_SETTINGS_DIR}:ro",
-        paths::settings_mirror_dir(id)?.display()
+        paths::read_only_mirror_dir(id)?.display()
     )];
     for mount in read_write {
-        let link = link_path(id, &mount.container)?;
-        volumes.push(format!("{}:{}", link.display(), mount.container.display()));
+        let source = mount_source_path(id, &mount.container)?;
+        volumes.push(format!("{}:{}", source.display(), mount.container.display()));
     }
     for volume in &volumes {
         // `-v` separates its fields with colons.
@@ -467,49 +474,54 @@ fn setting_mounts(sandbox: &Sandbox) -> Vec<Mount> {
     }
 }
 
-/// Point sandbox `id`'s links at `read_write`'s host paths (created if missing).
-/// The container mounts the links, and resolves them at every start (tested).
-fn point_links(id: &str, read_write: &[Mount]) -> Result<()> {
+/// Point sandbox `id`'s mount sources (symlinks) at `read_write`'s host folders (created if missing).
+/// The container mounts the sources, and resolves them at every start (tested).
+fn repoint_mount_sources(id: &str, read_write: &[Mount]) -> Result<()> {
     for mount in read_write {
+        ensure!(
+            mount.host.is_dir() || !mount.host.exists(),
+            "read-write setting {} must be a folder",
+            mount.host.display()
+        );
         std::fs::create_dir_all(&mount.host)?;
-        let link = link_path(id, &mount.container)?;
-        if let Some(parent) = link.parent() {
+        let source = mount_source_path(id, &mount.container)?;
+        if let Some(parent) = source.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        // Made aside, then renamed over the old link.
-        let staging = link.with_file_name(".relinking");
+        // Made aside, then renamed over the old one.
+        let staging = source.with_file_name(".repointing");
         let _ = std::fs::remove_file(&staging);
         symlink(&mount.host, &staging)?;
-        std::fs::rename(&staging, &link)?;
+        std::fs::rename(&staging, &source)?;
     }
     Ok(())
 }
 
-/// Where the link for `container` lives on the host: the container path, under the links dir.
-fn link_path(id: &str, container: &Path) -> Result<PathBuf> {
+/// Where the mount source for `container` lives on the host: the container path, under `mount_sources_dir`.
+fn mount_source_path(id: &str, container: &Path) -> Result<PathBuf> {
     let relative = container.strip_prefix("/").unwrap_or(container);
-    Ok(paths::links_dir(id)?.join(relative))
+    Ok(paths::mount_sources_dir(id)?.join(relative))
 }
 
 /// Mirror sandbox `id`'s read-only settings from the host.
-fn sync_settings(id: &str, read_only: &[Mount]) -> Result<()> {
-    std::fs::create_dir_all(paths::settings_mirror_dir(id)?)?;
+fn mirror_read_only_settings(id: &str, read_only: &[Mount]) -> Result<()> {
+    std::fs::create_dir_all(paths::read_only_mirror_dir(id)?)?;
     for mount in read_only {
-        mirror::sync(&mount.host, &mirror_path(id, &mount.container)?)?;
+        mirror::sync(&mount.host, &read_only_mirror_path(id, &mount.container)?)?;
     }
     Ok(())
 }
 
 /// Where the mirror of `container` lives on the host: the container path, under the mirror dir.
-fn mirror_path(id: &str, container: &Path) -> Result<PathBuf> {
+fn read_only_mirror_path(id: &str, container: &Path) -> Result<PathBuf> {
     let relative = container.strip_prefix("/").unwrap_or(container);
-    Ok(paths::settings_mirror_dir(id)?.join(relative))
+    Ok(paths::read_only_mirror_dir(id)?.join(relative))
 }
 
 /// Shell lines giving the agent the Mac's clipboard (images in, text out), for both ways agents read it:
 /// - running `xclip` / `wl-paste` (Claude): the helpers in `bin/`, pointed at the daemon
 /// - natively over Wayland (`arboard`): Docker's `clipboard-bridge`, if the image has it
-fn clipboard_bridge(gateway: Ipv4Addr) -> String {
+fn clipboard_setup(gateway: Ipv4Addr) -> String {
     let url = format!("http://{gateway}:{CLIPBOARD_PORT}/_sbx");
     format!(
         "export CONTAINER_SANDBOX_CLIPBOARD={url}\n\
@@ -520,10 +532,18 @@ fn clipboard_bridge(gateway: Ipv4Addr) -> String {
     )
 }
 
-/// Shell lines linking each read-only setting into place, from the mounted mirror.
-/// Links even what's missing on the host yet: it appears once the host has it.
+/// Shell lines telling the agent's prompt hook where it is and where to ask.
+fn host_paths_setup(gateway: Ipv4Addr) -> String {
+    format!(
+        "export CONTAINER_SANDBOX_HOST_PATHS=http://{gateway}:{HOST_PATHS_PORT}/host-paths\n\
+         export CONTAINER_SANDBOX_HOST_PATHS_HOOK={CONTAINER_MOUNT_DIR}/bin/host-paths.py\n"
+    )
+}
+
+/// Shell lines symlinking each read-only setting into place, from the mounted mirror.
+/// Symlinks even what's missing on the host yet: it appears once the host has it.
 /// A real file or folder already at the path is left alone.
-fn setting_links(read_only: &[Mount]) -> String {
+fn read_only_setting_symlink_lines(read_only: &[Mount]) -> String {
     let mut lines = String::new();
     for mount in read_only {
         let link = mount.container.display().to_string();

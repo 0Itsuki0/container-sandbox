@@ -15,9 +15,16 @@ const PLACEHOLDER_API_KEY: &str = "sk-ant-api03-proxy-managed";
 /// Claude's config dir in the container: set explicitly by `startup_script` (not left to the
 /// image's `HOME` / `CLAUDE_CONFIG_DIR`), so it's where `setting_mounts` puts things.
 const CONTAINER_CONFIG_DIR: &str = "/home/agent/.claude";
-/// Shared read-only, from the host's `~/.claude`.
-/// Not `~/.claude.json`, `history.jsonl`, `ide/`, `plugins/`, …: host state, secrets, macOS binaries.
-const READ_ONLY_SETTINGS: [&str; 6] = ["CLAUDE.md", "settings.json", "agents", "commands", "skills", "output-styles"];
+/// Shared read-only, from the host's `~/.claude`. Read-only because the host's Claude loads them too,
+/// outside the sandbox: plugins and skills can carry hooks (shell commands), and `CLAUDE.md`, rules,
+/// agents, commands, skills and output styles are instructions. Writable, a prompt-injected agent could run code on
+/// the Mac, or steer the host's Claude.
+/// Not `~/.claude.json`, `history.jsonl`, `ide/`, …: host state, secrets, macOS binaries.
+const READ_ONLY_SETTINGS: [&str; 8] =
+    ["CLAUDE.md", "rules", "settings.json", "agents", "commands", "skills", "output-styles", "plugins"];
+/// Shared read-write, from the host's `~/.claude`: under it, only the workspace's own folder
+/// (`project_dir_name`), its sessions.
+const PROJECTS_DIR: &str = "projects";
 
 impl AgentProvider for Claude {
     fn image(&self) -> &'static str {
@@ -40,10 +47,19 @@ impl AgentProvider for Claude {
             }
             None => {}
         }
+        // Attached only: files dropped into the terminal, fetched from the Mac before the prompt runs.
+        // Inline, on top of the user's settings (theirs are a read-only mirror).
+        let command = r#"sh -c 'command -v python3 >/dev/null 2>&1 && exec python3 "$1" || exec python "$1"' _ "$CONTAINER_SANDBOX_HOST_PATHS_HOOK""#;
+        let settings = json!({"hooks": {"UserPromptSubmit": [{"hooks": [
+            {"type": "command", "command": command, "timeout": 130}
+        ]}]}});
+        let hook = format!(" --settings {}", quote(&settings.to_string()));
         let args = match mode {
-            StartMode::Interactive { session_id } => format!(" --session-id {}", quote(session_id)),
-            StartMode::Resume { session_id } => format!(" --resume {}", quote(session_id)),
-            StartMode::Headless { prompt, session_id } => {
+            StartMode::Interactive { session_id } => {
+                format!(" --session-id {}{hook}", quote(session_id))
+            }
+            StartMode::Resume { session_id } => format!(" --resume {}{hook}", quote(session_id)),
+            StartMode::Detached { prompt, session_id } => {
                 format!(" -p --session-id {} -- {}", quote(session_id), quote(prompt))
             }
         };
@@ -61,6 +77,9 @@ impl AgentProvider for Claude {
         Ok(home.join(".claude"))
     }
 
+    /// If a path doesn't exist on host machine
+    /// - read-only mount: will be removed by Mirror (daemon): mirror::sync.
+    /// - read/write: an empty folder will be created on the host by repoint_mount_sources (src/daemon/sandbox.rs:479)
     fn setting_mounts(&self, config_home: &Path, workspace: &Path) -> Vec<Mount> {
         let host = config_home;
         let container = Path::new(CONTAINER_CONFIG_DIR);
@@ -74,7 +93,7 @@ impl AgentProvider for Claude {
             .collect();
         // Same folder name on both sides (the workspace has the same path):
         // a session started in the sandbox resumes on the host, and the other way round.
-        let project = Path::new("projects").join(project_dir_name(workspace));
+        let project = Path::new(PROJECTS_DIR).join(project_dir_name(workspace));
         mounts.push(Mount {
             host: host.join(&project),
             container: container.join(&project),
@@ -85,7 +104,7 @@ impl AgentProvider for Claude {
 
     fn session_exists(&self, config_home: &Path, workspace: &Path, session_id: &str) -> bool {
         config_home
-            .join("projects")
+            .join(PROJECTS_DIR)
             .join(project_dir_name(workspace))
             .join(format!("{session_id}.jsonl"))
             .is_file()
@@ -166,25 +185,37 @@ mod tests {
             "export CLAUDE_CONFIG_DIR=/home/agent/.claude\nmkdir -p \"$CLAUDE_CONFIG_DIR\" && cat > \"$CLAUDE_CONFIG_DIR/.credentials.json\" <<'EOF'\n"
         ));
         assert!(!script.contains("real-access"));
-        assert!(script.ends_with("\nEOF\nexec claude --dangerously-skip-permissions --session-id 's'"));
+        assert!(script.contains("\nEOF\nexec claude --dangerously-skip-permissions --session-id 's' --settings "));
     }
 
     #[test]
     fn without_credential_only_execs_claude() {
         let script = Claude::new(None).startup_script(&StartMode::Interactive { session_id: "s" });
-        assert_eq!(
-            script,
-            "export CLAUDE_CONFIG_DIR=/home/agent/.claude\nexec claude --dangerously-skip-permissions --session-id 's'"
-        );
+        assert!(script.starts_with(
+            "export CLAUDE_CONFIG_DIR=/home/agent/.claude\nexec claude --dangerously-skip-permissions --session-id 's' --settings "
+        ));
     }
 
     #[test]
     fn modes_pick_claude_arguments() {
         let claude = Claude::new(None);
         let resume = claude.startup_script(&StartMode::Resume { session_id: "abc" });
-        assert!(resume.ends_with("exec claude --dangerously-skip-permissions --resume 'abc'"));
-        let headless = claude.startup_script(&StartMode::Headless { prompt: "fix it's bug", session_id: "abc" });
-        assert!(headless.ends_with(r"-p --session-id 'abc' -- 'fix it'\''s bug'"));
+        assert!(resume.contains("exec claude --dangerously-skip-permissions --resume 'abc' --settings "));
+        let detached = claude.startup_script(&StartMode::Detached { prompt: "fix it's bug", session_id: "abc" });
+        assert!(detached.ends_with(r"-p --session-id 'abc' -- 'fix it'\''s bug'"));
+        assert!(!detached.contains("--settings"), "no prompt hook for detached runs");
+    }
+
+    #[test]
+    fn attached_modes_register_the_prompt_hook() {
+        let script = Claude::new(None).startup_script(&StartMode::Interactive { session_id: "s" });
+        let output = std::process::Command::new("sh")
+            .args(["-c", &format!("printf %s {}", script.split(" --settings ").nth(1).unwrap())])
+            .output()
+            .unwrap();
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let command = json["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"].as_str().unwrap();
+        assert!(command.ends_with(r#"_ "$CONTAINER_SANDBOX_HOST_PATHS_HOOK""#));
     }
 
     #[test]
@@ -201,7 +232,7 @@ mod tests {
         let host = Path::new("/Users/me/.claude");
         let mounts = Claude::new(None).setting_mounts(host, Path::new("/Users/me/app"));
         let read_only: Vec<_> = mounts.iter().filter(|m| m.read_only).map(|m| m.container.clone()).collect();
-        assert_eq!(read_only.len(), 6);
+        assert_eq!(read_only.len(), 8);
         assert!(read_only.contains(&Path::new("/home/agent/.claude/settings.json").to_path_buf()));
         let project = mounts.iter().find(|m| !m.read_only).unwrap();
         assert_eq!(project.host, host.join("projects/-Users-me-app"));

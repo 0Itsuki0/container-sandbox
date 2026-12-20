@@ -28,14 +28,14 @@ pub(crate) fn sandbox_dir(id: &str) -> Result<PathBuf> {
 
 /// Sandbox `id`'s mirror of the host's read-only settings; mounted read-only into its container.
 /// Outside `sandbox_dir`, so it's mounted on its own.
-pub(crate) fn settings_mirror_dir(id: &str) -> Result<PathBuf> {
-    Ok(app_dir()?.join("settings").join(id))
+pub(crate) fn read_only_mirror_dir(id: &str) -> Result<PathBuf> {
+    Ok(app_dir()?.join("read-only-mirror").join(id))
 }
 
-/// Sandbox `id`'s symlinks to its read-write settings; the container mounts the links, whose
-/// targets are resolved at every start, so they can follow the config home.
-pub(crate) fn links_dir(id: &str) -> Result<PathBuf> {
-    Ok(app_dir()?.join("links").join(id))
+/// Sandbox `id`'s mount sources for its read-write settings: symlinks to the host folders. The
+/// container mounts them, resolving their targets at every start, so they can follow the config home.
+pub(crate) fn mount_sources_dir(id: &str) -> Result<PathBuf> {
+    Ok(app_dir()?.join("mount-sources").join(id))
 }
 
 /// Every sandbox.

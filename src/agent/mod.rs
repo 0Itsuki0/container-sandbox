@@ -16,11 +16,13 @@ pub enum StartMode<'a> {
     Interactive { session_id: &'a str },
     /// Container attached: continue the sandbox's last session, `session_id`.
     Resume { session_id: &'a str },
-    /// Container detached: work `prompt` headless as `session_id`, then exit.
-    Headless { prompt: &'a str, session_id: &'a str },
+    /// Container detached: work `prompt` as `session_id`, then exit.
+    Detached { prompt: &'a str, session_id: &'a str },
 }
 
 /// A host path mounted into the agent's container.
+/// Read-write: a folder, created on the host if missing (a mount source must exist). Not a file: a
+/// single-file mount breaks on a rename-save, and a missing path doesn't say which to create.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Mount {
     pub(crate) host: PathBuf,
@@ -41,6 +43,7 @@ pub trait AgentProvider: ServiceAuth {
     fn config_home(&self) -> Result<PathBuf>;
 
     /// The settings under `config_home` to share with a sandbox whose workspace is `workspace`.
+    /// Read-write ones must be folders (see `Mount`).
     fn setting_mounts(&self, config_home: &Path, workspace: &Path) -> Vec<Mount>;
 
     /// Whether session `session_id` of `workspace` exists under `config_home`, so it can be resumed.

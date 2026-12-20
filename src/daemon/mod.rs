@@ -5,12 +5,13 @@
 //! - `client`: the CLI side
 //! - `launchd`: the daemon's launchd job and socket
 //! - `service`: the daemon process
-//! - `sandbox`, `mirror`, `open_url`, `clipboard`: what the daemon does
-//! - `host_http`: the HTTP the open-url and clipboard listeners speak
+//! - `sandbox`, `mirror`, `open_url`, `clipboard`, `host_paths`: what the daemon does
+//! - `host_http`: the HTTP the open-url, clipboard and host-paths listeners speak
 
 mod client;
 mod clipboard;
 mod host_http;
+mod host_paths;
 mod launchd;
 mod mirror;
 mod open_url;
@@ -34,13 +35,15 @@ pub use service::run;
 const PROXY_PORT: u16 = 3128;
 /// The open-url listener, next to the proxy.
 const OPEN_URL_PORT: u16 = 3129;
-/// The clipboard listener, for the container's `clipboard-bridge`.
+/// The clipboard listener, for the container's `clipboard-bridge` and clipboard helpers.
 const CLIPBOARD_PORT: u16 = 3130;
+/// The listener for files a prompt names on the Mac.
+const HOST_PATHS_PORT: u16 = 3131;
 
 #[derive(Serialize, Deserialize)]
 pub enum DaemonRequest {
     /// Create sandbox `name` (or a new uuid) if missing, and write its `start.sh`; the CLI starts it.
-    /// `detach`: the task for a headless run. `workspace`: mounted at the same path.
+    /// `detach`: the task for a detached run. `workspace`: mounted at the same path.
     /// `config_home`: the agent's host config dir, chosen by the CLI.
     PrepareRun {
         name: Option<String>,
