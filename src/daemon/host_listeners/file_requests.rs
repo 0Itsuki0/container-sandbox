@@ -1,9 +1,8 @@
 //! Files from the Mac named in a sandbox prompt: a path dropped into the terminal only types the path,
-//! which doesn't exist in the container. The agent's prompt hook (`file_request_hook.py`) finds the
-//! absolute paths in the prompt, keeps those missing in the container (only it knows what it has:
-//! copied earlier, its own files such as `/usr/bin/env`) and posts them here, one per line. The ones
-//! on the Mac, outside the workspace, are asked for in a dialog; if allowed, they go back as a tar
-//! archive, unpacked at the same paths in the container.
+//! which doesn't exist in the container. The agent's prompt hook (`HOOK`) sends the prompt here. The
+//! absolute paths in it that exist on the Mac, outside the workspace, are asked for in a dialog,
+//! every time: if allowed, they go back as a tar archive, unpacked at the same paths in the
+//! container, replacing an earlier copy with the Mac's version of now. A folder goes whole.
 //!
 //! Anything in the container can call this, not only the hook: an unexpected dialog is the defence.
 
@@ -14,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
 
 use super::http::{read_request, respond};
 use super::{quote_for_applescript, run_applescript, write_executable};
@@ -22,10 +22,16 @@ use crate::sandbox::registry;
 
 /// The listener's port.
 pub(super) const PORT: u16 = 3131;
-/// The agent's prompt hook: files the prompt names on the Mac, copied into the container.
-const HOOK: &str = include_str!("file_request_hook.py");
+/// The agent's prompt hook: sends the hook event (`{"prompt": …, …}`) unchanged, unpacks the files
+/// that come back at their paths. Always succeeds, so it never blocks a prompt.
+const HOOK: &str = r#"#!/bin/sh
+curl -s --noproxy '*' -m 120 --data-binary @- "$CONTAINER_SANDBOX_FILE_REQUESTS" | sudo -n tar -x --no-same-owner -C / 2>/dev/null
+exit 0
+"#;
 /// In the sandbox's `bin` dir: `HOOK`.
-const HOOK_FILE: &str = "file-request-hook.py";
+const HOOK_FILE: &str = "file-request-hook";
+/// Prose punctuation a path may be followed by: "see /a/b." names /a/b.
+const TRAILING_PUNCTUATION: [char; 7] = ['.', ',', ';', ':', ')', '!', '?'];
 
 pub(super) fn write_helpers(bin: &Path) -> Result<()> {
     write_executable(&bin.join(HOOK_FILE), HOOK)
@@ -39,7 +45,7 @@ pub(super) fn start_script_lines(gateway: Ipv4Addr, bin_in_container: &str) -> S
     )
 }
 
-/// The paths the hook sends.
+/// The hook event the hook sends: a prompt.
 const MAX_REQUEST_BYTES: usize = 4 << 20;
 /// Larger copies are refused: a dropped folder can be anything.
 const MAX_COPY_BYTES: u64 = 512 << 20;
@@ -66,20 +72,21 @@ pub(super) fn serve(bind: SocketAddr, egress: &Egress) {
 }
 
 fn handle_file_request(stream: &mut TcpStream, sandbox_name: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    struct HookEvent {
+        prompt: String,
+    }
     let request = read_request(stream, MAX_REQUEST_BYTES)?;
-    let requested = String::from_utf8(request.body)?;
+    let prompt = serde_json::from_slice::<HookEvent>(&request.body)?.prompt;
     let workspace = registry::list()?
         .into_iter()
         .find(|sandbox| sandbox.name == sandbox_name)
         .map(|sandbox| sandbox.workspace)
         .context("sandbox not in the registry")?;
-    // Inside the workspace, the container has them; a missing one was deleted there on purpose.
-    let paths: Vec<PathBuf> = requested
-        .lines()
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute() && path.exists() && !path.starts_with(&workspace))
-        .collect::<BTreeSet<_>>()
+    // Inside the workspace, the container has them.
+    let paths: Vec<PathBuf> = mac_paths_in(&prompt)
         .into_iter()
+        .filter(|path| !path.starts_with(&workspace))
         .collect();
     if paths.is_empty() || !ask_user_permission(sandbox_name, &paths)? {
         respond(stream, "200 OK", "application/x-tar", b"");
@@ -88,6 +95,52 @@ fn handle_file_request(stream: &mut TcpStream, sandbox_name: &str) -> Result<()>
     let size: u64 = paths.iter().map(|path| size_of(path)).sum();
     ensure!(size <= MAX_COPY_BYTES, "{size} bytes asked for, more than {MAX_COPY_BYTES}");
     send_archive(stream, &paths)
+}
+
+/// The absolute paths in `prompt` that exist on this Mac. With prose punctuation after a path,
+/// whichever spelling exists.
+fn mac_paths_in(prompt: &str) -> BTreeSet<PathBuf> {
+    absolute_paths_in(prompt)
+        .into_iter()
+        .filter_map(|path| {
+            let trimmed = path.trim_end_matches(TRAILING_PUNCTUATION).to_owned();
+            [path, trimmed].into_iter().map(PathBuf::from).find(|path| path.is_absolute() && path.exists())
+        })
+        .collect()
+}
+
+/// The absolute paths in `prompt`, as terminals type dropped files: `/a/b`, `/a/my\ file`,
+/// `'/a/my file'`, `"/a/my file"`.
+fn absolute_paths_in(prompt: &str) -> Vec<String> {
+    let chars: Vec<char> = prompt.chars().collect();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let starts_word = i == 0 || chars[i - 1].is_whitespace() || matches!(chars[i - 1], '(' | '[');
+        if starts_word && matches!(chars[i], '\'' | '"') && chars.get(i + 1) == Some(&'/') {
+            let quote = chars[i];
+            if let Some(end) = chars[i + 1..].iter().position(|&c| c == quote) {
+                found.push(chars[i + 1..i + 1 + end].iter().collect());
+                i += end + 2;
+                continue;
+            }
+        }
+        if starts_word && chars[i] == '/' {
+            let mut path = String::new();
+            while i < chars.len() && !chars[i].is_whitespace() {
+                // A backslash escapes the next character, e.g. a space.
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 1;
+                }
+                path.push(chars[i]);
+                i += 1;
+            }
+            found.push(path);
+            continue;
+        }
+        i += 1;
+    }
+    found
 }
 
 /// Ask on the Mac. Unanswered within `DIALOG_TIMEOUT_SECONDS`: denied.
@@ -135,4 +188,29 @@ fn send_archive(stream: &mut TcpStream, paths: &[PathBuf]) -> Result<()> {
     io::copy(&mut tar.stdout.take().context("no stdout")?, stream)?;
     tar.wait()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_paths_as_terminals_type_them() {
+        let prompt = r#"look at /tmp/a/shot.png and /tmp/a/my\ file.txt, also '/tmp/a/q d' "/tmp/a/dq" (/tmp/a/x). not a/b or http://x/y"#;
+        assert_eq!(
+            absolute_paths_in(prompt),
+            ["/tmp/a/shot.png", "/tmp/a/my file.txt,", "/tmp/a/q d", "/tmp/a/dq", "/tmp/a/x)."]
+        );
+    }
+
+    #[test]
+    fn keeps_paths_on_the_mac_trimming_prose_punctuation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("my file.txt");
+        std::fs::write(&file, "x")?;
+        let escaped = file.display().to_string().replace(' ', "\\ ");
+        let prompt = format!("see {escaped}. and /nonexistent/thing");
+        assert_eq!(mac_paths_in(&prompt).into_iter().collect::<Vec<_>>(), [file]);
+        Ok(())
+    }
 }

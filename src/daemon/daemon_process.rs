@@ -127,7 +127,7 @@ pub fn run() -> Result<()> {
     setup::refresh_ca_and_helpers(egress.ca_cert_pem(), &HostListeners)?;
     // Once, at start: sandboxes already running (this daemon replaced one) keep it up.
     let running: Arc<RunningSandboxes> = Arc::new(Mutex::new(
-        commands::running()?.into_iter().map(|sandbox| (sandbox.name, false)).collect(),
+        commands::running_sandboxes()?.into_iter().map(|sandbox| (sandbox.name, false)).collect(),
     ));
     host_listeners::start(&egress, &running);
     thread::spawn(|| {
@@ -204,7 +204,7 @@ fn handle_request(
             name,
             agent,
             api_key,
-            detach,
+            detach_task,
             notify_on_exit,
             workspace,
             read_only,
@@ -218,7 +218,7 @@ fn handle_request(
                 name,
                 &agent,
                 provider.as_ref(),
-                detach.as_deref(),
+                detach_task.as_deref(),
                 &workspace,
                 egress.ca_cert_pem(),
                 &HostListeners,
@@ -228,7 +228,7 @@ fn handle_request(
             egress.add(&prepared.name, prepared.subnet, vec![provider])?;
             // A running one is still running its earlier start: this prepared none.
             if !prepared.running {
-                let notify = detach.is_some() && notify_on_exit;
+                let notify = detach_task.is_some() && notify_on_exit;
                 running.lock().unwrap().insert(prepared.name.clone(), notify);
             }
             DaemonResponse::RunPrepared {
@@ -238,7 +238,7 @@ fn handle_request(
             }
         }
         DaemonRequest::StopAll { force } => {
-            let sandboxes = commands::running()?;
+            let sandboxes = commands::running_sandboxes()?;
             if !force && !sandboxes.is_empty() {
                 let names: Vec<&str> = sandboxes.iter().map(|sandbox| sandbox.name.as_str()).collect();
                 bail!(
@@ -248,7 +248,7 @@ fn handle_request(
             }
             for sandbox in sandboxes {
                 forget(egress, running, &sandbox.name);
-                commands::stop_locked(&sandbox.name)?;
+                commands::stop_container_of(&sandbox.name)?;
             }
             DaemonResponse::Done
         }

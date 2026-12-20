@@ -23,14 +23,14 @@ pub use daemon_process::{
 #[derive(Serialize, Deserialize)]
 pub enum DaemonRequest {
     /// Create sandbox `name` (or a new uuid) if missing, and write its `start.sh`; the CLI starts it.
-    /// `detach`: the task for a detached run. `notify_on_exit`: with `detach`, a notification when
+    /// `detach_task`: the task for a detached run. `notify_on_exit`: with `detach_task`, a notification when
     /// its agent exits by itself. `workspace`: mounted at the same path.
     /// `config_home`: the agent's host config dir, chosen by the CLI.
     PrepareRun {
         name: Option<String>,
         agent: String,
         api_key: Option<String>,
-        detach: Option<String>,
+        detach_task: Option<String>,
         notify_on_exit: bool,
         workspace: PathBuf,
         read_only: bool,
