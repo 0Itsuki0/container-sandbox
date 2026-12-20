@@ -11,14 +11,14 @@ use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::PrivateKeyDer;
 
-pub(crate) struct Ca {
+pub(super) struct Ca {
     issuer: CertifiedIssuer<'static, KeyPair>,
     /// One server config per intercepted host, minted on first use.
     configs: Mutex<HashMap<String, Arc<ServerConfig>>>,
 }
 
 impl Ca {
-    pub(crate) fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
@@ -32,12 +32,12 @@ impl Ca {
     }
 
     /// The CA certificate the container must trust.
-    pub(crate) fn pem(&self) -> String {
+    pub(super) fn pem(&self) -> String {
         self.issuer.pem()
     }
 
     /// A TLS server config presenting a certificate for `host`.
-    pub(crate) fn server_config(&self, host: &str) -> Result<Arc<ServerConfig>> {
+    pub(super) fn server_config(&self, host: &str) -> Result<Arc<ServerConfig>> {
         let mut configs = self.configs.lock().unwrap();
         if let Some(config) = configs.get(host) {
             return Ok(config.clone());

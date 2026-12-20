@@ -31,7 +31,7 @@ use super::keychain;
 use super::service_auth::{Body, ServiceAuth, full_body};
 
 /// A running proxy. Dropping it stops the proxy.
-pub struct Egress {
+pub(crate) struct Egress {
     ca_pem: String,
     state: Arc<State>,
     shutdown: Option<oneshot::Sender<()>>,
@@ -40,9 +40,9 @@ pub struct Egress {
 
 /// An IPv4 subnet, e.g. `192.168.65.0/24`.
 #[derive(Clone, Copy, Debug)]
-pub struct Subnet {
-    pub network: Ipv4Addr,
-    pub prefix: u8,
+pub(crate) struct Subnet {
+    pub(crate) network: Ipv4Addr,
+    pub(crate) prefix: u8,
 }
 
 impl FromStr for Subnet {
@@ -96,7 +96,7 @@ impl State {
 
 impl Egress {
     /// Start proxying on `bind` in a background thread. Serves no sandbox until [`Self::add`].
-    pub fn start(bind: SocketAddr) -> Result<Self> {
+    pub(crate) fn start(bind: SocketAddr) -> Result<Self> {
         let ca = Ca::new()?;
         let ca_pem = ca.pem();
         let listener = std::net::TcpListener::bind(bind)?;
@@ -125,7 +125,7 @@ impl Egress {
 
     /// Serve connections from `subnet` as `sandbox_id`, with `auths`.
     /// An auth without a credential gets the one Keychain kept from its last launch.
-    pub fn add(&self, sandbox_id: &str, subnet: Subnet, auths: Vec<Arc<dyn ServiceAuth>>) -> Result<()> {
+    pub(crate) fn add(&self, sandbox_id: &str, subnet: Subnet, auths: Vec<Arc<dyn ServiceAuth>>) -> Result<()> {
         let route = SandboxRoute {
             sandbox_id: sandbox_id.to_owned(),
             subnet,
@@ -144,23 +144,23 @@ impl Egress {
     }
 
     /// Stop serving `sandbox_id`.
-    pub fn remove(&self, sandbox_id: &str) {
+    pub(crate) fn remove(&self, sandbox_id: &str) {
         let mut routes = self.state.routes.write().unwrap();
         routes.retain(|route| route.sandbox_id != sandbox_id);
     }
 
     /// Delete `auth`'s credential kept for `sandbox_id`.
-    pub fn delete_credential(sandbox_id: &str, auth: &dyn ServiceAuth) -> Result<()> {
+    pub(crate) fn delete_credential(sandbox_id: &str, auth: &dyn ServiceAuth) -> Result<()> {
         keychain::delete(&keychain::account(sandbox_id, auth.service()))
     }
 
     /// The sandbox whose subnet `ip` is in.
-    pub fn sandbox_of(&self, ip: IpAddr) -> Option<String> {
+    pub(crate) fn sandbox_of(&self, ip: IpAddr) -> Option<String> {
         self.state.route_for(ip).map(|route| route.sandbox_id.clone())
     }
 
     /// The CA certificate (PEM) the container must trust.
-    pub fn ca_cert_pem(&self) -> &str {
+    pub(crate) fn ca_cert_pem(&self) -> &str {
         &self.ca_pem
     }
 }

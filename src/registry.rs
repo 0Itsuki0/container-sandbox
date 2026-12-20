@@ -9,33 +9,33 @@ use serde::{Deserialize, Serialize};
 use crate::paths;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Sandbox {
+pub(crate) struct Sandbox {
     /// Also its container's id: the container runs with `--name <id>`.
-    pub id: String,
-    pub agent: String,
-    pub image: String,
+    pub(crate) id: String,
+    pub(crate) agent: String,
+    pub(crate) image: String,
     /// RFC 3339.
-    pub created: String,
+    pub(crate) created: String,
     /// The last detached run's session, resumed by the next attached run.
-    pub session_id: Option<String>,
+    pub(crate) session_id: Option<String>,
     /// The host directory mounted at the same path in the container.
-    pub workspace: String,
-    pub read_only: bool,
+    pub(crate) workspace: String,
+    pub(crate) read_only: bool,
     /// The agent's host config dir the sandbox uses (Claude: `CLAUDE_CONFIG_DIR` / `~/.claude`).
     /// Empty for sandboxes made before it was kept.
     #[serde(default)]
-    pub config_home: String,
+    pub(crate) config_home: String,
     /// Its last start was `--detach`: while running, it's working on a detached task.
     #[serde(default)]
-    pub detached: bool,
+    pub(crate) detached: bool,
 }
 
-pub fn list() -> Result<Vec<Sandbox>> {
+pub(crate) fn list() -> Result<Vec<Sandbox>> {
     read(&paths::registry_file()?)
 }
 
 /// Record `sandbox`, replacing any entry with the same id.
-pub fn add(sandbox: Sandbox) -> Result<()> {
+pub(crate) fn add(sandbox: Sandbox) -> Result<()> {
     let path = paths::registry_file()?;
     let mut sandboxes = read(&path)?;
     sandboxes.retain(|existing| existing.id != sandbox.id);
@@ -43,7 +43,7 @@ pub fn add(sandbox: Sandbox) -> Result<()> {
     write(&path, &sandboxes)
 }
 
-pub fn remove(id: &str) -> Result<()> {
+pub(crate) fn remove(id: &str) -> Result<()> {
     let path = paths::registry_file()?;
     let mut sandboxes = read(&path)?;
     sandboxes.retain(|existing| existing.id != id);

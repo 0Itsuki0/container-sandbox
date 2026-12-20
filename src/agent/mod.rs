@@ -23,9 +23,9 @@ pub enum StartMode<'a> {
 /// A host path mounted into the agent's container.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Mount {
-    pub host: PathBuf,
-    pub container: PathBuf,
-    pub read_only: bool,
+    pub(crate) host: PathBuf,
+    pub(crate) container: PathBuf,
+    pub(crate) read_only: bool,
 }
 
 /// An agent is its own service's auth, plus how it starts in the container.

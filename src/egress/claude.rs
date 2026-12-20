@@ -14,17 +14,17 @@ use super::service_auth::{Body, BoxFuture, RealCredential, Secret, ServiceAuth, 
 const API_HOSTS: [&str; 2] = ["api.anthropic.com", "mcp-proxy.anthropic.com"];
 const TOKEN_HOST: &str = "platform.claude.com";
 const TOKEN_PATH: &str = "/v1/oauth/token";
-pub const PLACEHOLDER_ACCESS_TOKEN: &str = "sk-ant-oat01-proxy-managed";
-pub const PLACEHOLDER_REFRESH_TOKEN: &str = "sk-ant-ort01-proxy-managed";
+pub(crate) const PLACEHOLDER_ACCESS_TOKEN: &str = "sk-ant-oat01-proxy-managed";
+pub(crate) const PLACEHOLDER_REFRESH_TOKEN: &str = "sk-ant-ort01-proxy-managed";
 
 /// Claude Code, authenticated by API key or claude.ai OAuth.
-pub struct Claude {
+pub(crate) struct Claude {
     cred: RwLock<Option<RealCredential>>,
 }
 
 impl Claude {
     /// With `api_key`, key mode; without, OAuth (loaded from Keychain or issued by `/login`).
-    pub fn new(api_key: Option<&str>) -> Self {
+    pub(crate) fn new(api_key: Option<&str>) -> Self {
         let cred = api_key.map(|key| RealCredential::ApiKey(Secret(key.to_owned())));
         Self { cred: RwLock::new(cred) }
     }

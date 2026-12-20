@@ -12,11 +12,11 @@ const KEYCHAIN_SERVICE: &str = "container-sandbox";
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 
 /// The account of `service`'s credential in `sandbox_id`.
-pub(crate) fn account(sandbox_id: &str, service: &str) -> String {
+pub(super) fn account(sandbox_id: &str, service: &str) -> String {
     format!("{sandbox_id}/{service}")
 }
 
-pub(crate) fn load(account: &str) -> Result<Option<RealCredential>> {
+pub(super) fn load(account: &str) -> Result<Option<RealCredential>> {
     match get_generic_password(KEYCHAIN_SERVICE, account) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
         Err(error) if error.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
@@ -24,12 +24,12 @@ pub(crate) fn load(account: &str) -> Result<Option<RealCredential>> {
     }
 }
 
-pub(crate) fn save(account: &str, cred: &RealCredential) -> Result<()> {
+pub(super) fn save(account: &str, cred: &RealCredential) -> Result<()> {
     set_generic_password(KEYCHAIN_SERVICE, account, &serde_json::to_vec(cred)?)?;
     Ok(())
 }
 
-pub(crate) fn delete(account: &str) -> Result<()> {
+pub(super) fn delete(account: &str) -> Result<()> {
     match delete_generic_password(KEYCHAIN_SERVICE, account) {
         Ok(()) => Ok(()),
         Err(error) if error.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(()),

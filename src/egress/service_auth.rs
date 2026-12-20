@@ -56,7 +56,7 @@ pub enum RealCredential {
 
 /// A secret string. `Debug` never prints it.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub struct Secret(pub String);
+pub struct Secret(pub(crate) String);
 
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -65,7 +65,7 @@ impl fmt::Debug for Secret {
 }
 
 /// A body holding `bytes`.
-pub(crate) fn full_body(bytes: impl Into<Bytes>) -> Body {
+pub(super) fn full_body(bytes: impl Into<Bytes>) -> Body {
     Full::new(bytes.into())
         .map_err(|never: Infallible| match never {})
         .boxed()

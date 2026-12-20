@@ -6,6 +6,6 @@ mod keychain;
 mod proxy;
 mod service_auth;
 
-pub use claude::{Claude, PLACEHOLDER_ACCESS_TOKEN, PLACEHOLDER_REFRESH_TOKEN};
-pub use proxy::{Egress, Subnet};
+pub(crate) use claude::{Claude, PLACEHOLDER_ACCESS_TOKEN, PLACEHOLDER_REFRESH_TOKEN};
+pub(crate) use proxy::{Egress, Subnet};
 pub use service_auth::{Body, BoxFuture, RealCredential, Secret, ServiceAuth};

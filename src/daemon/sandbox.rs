@@ -13,12 +13,17 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 
-use super::{CONTAINER_MOUNT_DIR, CONTAINER_SETTINGS_DIR, OPEN_URL_PORT, PROXY_PORT, SandboxStatus, mirror};
+use super::{OPEN_URL_PORT, PROXY_PORT, SandboxStatus, mirror};
 use crate::agent::{self, Mount, StartMode};
 use crate::egress::{Egress, Subnet};
 use crate::paths;
 use crate::registry::{self, Sandbox};
 use crate::shell::quote;
+
+/// Where `paths::sandbox_dir(id)` appears in the container.
+const CONTAINER_MOUNT_DIR: &str = "/mnt/container-sandbox";
+/// Where `paths::settings_mirror_dir(id)` appears in the container, read-only.
+const CONTAINER_SETTINGS_DIR: &str = "/mnt/container-sandbox-settings";
 
 /// Asks the host to open one http(s) URL. Installed as `xdg-open` and set as `BROWSER`.
 const OPEN_URL_HELPER: &str = r#"#!/bin/sh
