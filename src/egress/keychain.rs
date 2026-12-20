@@ -1,11 +1,11 @@
-//! Each service's `RealCredential` per sandbox, in the macOS Keychain, between launches.
+//! Each service's `Credential` per sandbox, in the macOS Keychain, between launches.
 
 use anyhow::Result;
 use security_framework::passwords::{
     delete_generic_password, get_generic_password, set_generic_password,
 };
 
-use super::RealCredential;
+use super::Credential;
 
 const KEYCHAIN_SERVICE: &str = "container-sandbox";
 /// `errSecItemNotFound`.
@@ -16,7 +16,7 @@ pub(super) fn account(sandbox_name: &str, service: &str) -> String {
     format!("{sandbox_name}/{service}")
 }
 
-pub(super) fn load(account: &str) -> Result<Option<RealCredential>> {
+pub(super) fn load(account: &str) -> Result<Option<Credential>> {
     match get_generic_password(KEYCHAIN_SERVICE, account) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
         Err(error) if error.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
@@ -24,7 +24,7 @@ pub(super) fn load(account: &str) -> Result<Option<RealCredential>> {
     }
 }
 
-pub(super) fn save(account: &str, cred: &RealCredential) -> Result<()> {
+pub(super) fn save(account: &str, cred: &Credential) -> Result<()> {
     set_generic_password(KEYCHAIN_SERVICE, account, &serde_json::to_vec(cred)?)?;
     Ok(())
 }

@@ -25,10 +25,10 @@ pub trait ServiceAuth: Send + Sync {
     fn intercepts(&self, host: &str) -> bool;
 
     /// The credential held in memory.
-    fn credential(&self) -> Option<RealCredential>;
+    fn credential(&self) -> Option<Credential>;
 
     /// Replace the credential held in memory, e.g. with the one Keychain kept from the last launch.
-    fn set_credential(&self, cred: RealCredential);
+    fn set_credential(&self, cred: Credential);
 
     /// Rewrite an outbound request: placeholder → real. The URI is absolute (`https://host/path`).
     fn on_request<'a>(&'a self, req: Request<Body>) -> BoxFuture<'a, Result<Request<Body>>>;
@@ -39,12 +39,12 @@ pub trait ServiceAuth: Send + Sync {
         &'a self,
         uri: &'a Uri,
         res: Response<Body>,
-    ) -> BoxFuture<'a, Result<(Response<Body>, Option<RealCredential>)>>;
+    ) -> BoxFuture<'a, Result<(Response<Body>, Option<Credential>)>>;
 }
 
-/// The real secret, held on the host. The container only ever sees placeholders.
+/// A service's credential. Held on the host: the container only ever sees placeholders.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum RealCredential {
+pub enum Credential {
     ApiKey(Secret),
     OAuth {
         access_token: Secret,
@@ -55,6 +55,8 @@ pub enum RealCredential {
 }
 
 /// A secret string. `Debug` never prints it.
+/// No plain `String`: `Credential` derives `Debug`, so with plain strings any `{:?}` of one (an
+/// error message, an `eprintln!` into `daemon.log`, a failing test) would print the real token.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Secret(pub(crate) String);
 

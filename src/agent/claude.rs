@@ -12,7 +12,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 
 use super::{AgentProvider, Mount, Sharing, StartMode};
-use crate::egress::{Body, BoxFuture, RealCredential, Secret, ServiceAuth, full_body};
+use crate::egress::{Body, BoxFuture, Credential, Secret, ServiceAuth, full_body};
 use crate::shell::quote;
 
 /// Claude's OAuth credentials, in its config dir.
@@ -39,7 +39,7 @@ const PLACEHOLDER_REFRESH_TOKEN: &str = "sk-ant-ort01-proxy-managed";
 
 /// Claude Code, authenticated by API key or claude.ai OAuth.
 pub(crate) struct Claude {
-    cred: RwLock<Option<RealCredential>>,
+    cred: RwLock<Option<Credential>>,
     /// Set by `new_session_id`: this run starts that session, rather than resuming one.
     new_session: AtomicBool,
 }
@@ -47,7 +47,7 @@ pub(crate) struct Claude {
 impl Claude {
     /// With `api_key`, key mode; without, OAuth (loaded from Keychain or issued by `/login`).
     pub(crate) fn new(api_key: Option<&str>) -> Self {
-        let cred = api_key.map(|key| RealCredential::ApiKey(Secret(key.to_owned())));
+        let cred = api_key.map(|key| Credential::ApiKey(Secret(key.to_owned())));
         Self { cred: RwLock::new(cred), new_session: AtomicBool::new(false) }
     }
 }
@@ -68,7 +68,7 @@ impl AgentProvider for Claude {
         let mut script = String::new();
         // Placeholders only, so writing them inline exposes nothing.
         match self.credential() {
-            Some(RealCredential::ApiKey(_)) => {
+            Some(Credential::ApiKey(_)) => {
                 script.push_str(&format!("export ANTHROPIC_API_KEY={PLACEHOLDER_API_KEY}\n"));
             }
             Some(oauth) => {
@@ -162,8 +162,8 @@ fn project_dir_name(path: &Path) -> String {
 }
 
 /// `CREDENTIALS_FILE` (in the config dir) for an OAuth credential: placeholders, real expiry and scopes.
-fn credentials_file(cred: &RealCredential) -> Option<String> {
-    let RealCredential::OAuth { expires_at, scopes, .. } = cred else {
+fn credentials_file(cred: &Credential) -> Option<String> {
+    let Credential::OAuth { expires_at, scopes, .. } = cred else {
         return None;
     };
     let expires_at = expires_at.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
@@ -196,7 +196,7 @@ fn swap_in_placeholder(json: &mut Value, key: &str, placeholder: &str) -> Option
 
 async fn on_request(
     mut req: Request<Body>,
-    cred: Option<&RealCredential>,
+    cred: Option<&Credential>,
 ) -> Result<Request<Body>> {
     if is_api_host(req.uri()) {
         let placeholder = format!("Bearer {PLACEHOLDER_ACCESS_TOKEN}");
@@ -205,7 +205,7 @@ async fn on_request(
             .get(AUTHORIZATION)
             .is_some_and(|value| value == placeholder.as_str());
         match cred {
-            Some(RealCredential::ApiKey(key)) => {
+            Some(Credential::ApiKey(key)) => {
                 let headers = req.headers_mut();
                 headers.insert("x-api-key", HeaderValue::from_str(&key.0)?);
                 // A placeholder bearer must never reach Anthropic.
@@ -213,7 +213,7 @@ async fn on_request(
                     headers.remove(AUTHORIZATION);
                 }
             }
-            Some(RealCredential::OAuth { access_token, .. }) if has_placeholder => {
+            Some(Credential::OAuth { access_token, .. }) if has_placeholder => {
                 let real = HeaderValue::from_str(&format!("Bearer {}", access_token.0))?;
                 req.headers_mut().insert(AUTHORIZATION, real);
             }
@@ -226,7 +226,7 @@ async fn on_request(
         // Keeps the response readable for `on_response`.
         req.headers_mut()
             .insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-        if let Some(RealCredential::OAuth { refresh_token, .. }) = cred {
+        if let Some(Credential::OAuth { refresh_token, .. }) = cred {
             let (mut parts, body) = req.into_parts();
             let body = body.collect().await?.to_bytes();
             let body = std::str::from_utf8(&body)?
@@ -242,8 +242,8 @@ async fn on_request(
 async fn on_response(
     uri: &Uri,
     res: Response<Body>,
-    cred: Option<&RealCredential>,
-) -> Result<(Response<Body>, Option<RealCredential>)> {
+    cred: Option<&Credential>,
+) -> Result<(Response<Body>, Option<Credential>)> {
     if !is_token_endpoint(uri) || !res.status().is_success() {
         return Ok((res, None));
     }
@@ -257,7 +257,7 @@ async fn on_response(
     let access_token = swap_in_placeholder(&mut json, "access_token", PLACEHOLDER_ACCESS_TOKEN)
         .context("token response has no access_token")?;
     let previous = match cred {
-        Some(RealCredential::OAuth { refresh_token, scopes, .. }) => Some((refresh_token, scopes)),
+        Some(Credential::OAuth { refresh_token, scopes, .. }) => Some((refresh_token, scopes)),
         _ => None,
     };
     // A refresh may omit refresh_token or scope; the previous ones stay valid.
@@ -278,7 +278,7 @@ async fn on_response(
     let body = serde_json::to_vec(&json)?;
     parts.headers.remove(TRANSFER_ENCODING);
     parts.headers.insert(CONTENT_LENGTH, body.len().into());
-    let issued = RealCredential::OAuth {
+    let issued = Credential::OAuth {
         access_token: Secret(access_token),
         refresh_token: Secret(refresh_token),
         expires_at: SystemTime::now() + Duration::from_secs(expires_in),
@@ -296,11 +296,11 @@ impl ServiceAuth for Claude {
         host == TOKEN_HOST || API_HOSTS.contains(&host)
     }
 
-    fn credential(&self) -> Option<RealCredential> {
+    fn credential(&self) -> Option<Credential> {
         self.cred.read().unwrap().clone()
     }
 
-    fn set_credential(&self, cred: RealCredential) {
+    fn set_credential(&self, cred: Credential) {
         *self.cred.write().unwrap() = Some(cred);
     }
 
@@ -312,7 +312,7 @@ impl ServiceAuth for Claude {
         &'a self,
         uri: &'a Uri,
         res: Response<Body>,
-    ) -> BoxFuture<'a, Result<(Response<Body>, Option<RealCredential>)>> {
+    ) -> BoxFuture<'a, Result<(Response<Body>, Option<Credential>)>> {
         Box::pin(async move {
             let (res, issued) = on_response(uri, res, self.credential().as_ref()).await?;
             if let Some(issued) = &issued {
@@ -328,8 +328,8 @@ mod tests {
     use super::*;
     use crate::agent::get;
 
-    fn oauth() -> RealCredential {
-        RealCredential::OAuth {
+    fn oauth() -> Credential {
+        Credential::OAuth {
             access_token: Secret("real-access".into()),
             refresh_token: Secret("real-refresh".into()),
             expires_at: UNIX_EPOCH + Duration::from_secs(1_000),
@@ -343,7 +343,7 @@ mod tests {
         claude
     }
 
-    fn claude(cred: Option<RealCredential>) -> Claude {
+    fn claude(cred: Option<Credential>) -> Claude {
         let claude = Claude::new(None);
         if let Some(cred) = cred {
             claude.set_credential(cred);
@@ -395,7 +395,7 @@ mod tests {
     #[tokio::test]
     async fn sets_api_key() -> Result<()> {
         let req = request("https://api.anthropic.com/v1/messages", None, "");
-        let key = RealCredential::ApiKey(Secret("real-key".into()));
+        let key = Credential::ApiKey(Secret("real-key".into()));
         let req = claude(Some(key)).on_request(req).await?;
         assert_eq!(req.headers()["x-api-key"], "real-key");
         Ok(())
@@ -428,7 +428,7 @@ mod tests {
         assert_eq!(json["refresh_token"], PLACEHOLDER_REFRESH_TOKEN);
         assert_eq!(json["expires_in"], 3600);
 
-        let Some(RealCredential::OAuth { access_token, refresh_token, scopes, .. }) = issued else {
+        let Some(Credential::OAuth { access_token, refresh_token, scopes, .. }) = issued else {
             panic!("expected an OAuth credential");
         };
         assert_eq!(access_token.0, "new-access");
@@ -442,7 +442,7 @@ mod tests {
         let uri: Uri = "https://platform.claude.com/v1/oauth/token".parse()?;
         let res = Response::new(full_body(r#"{"access_token":"new-access","expires_in":3600}"#));
         let (_, issued) = claude(Some(oauth())).on_response(&uri, res).await?;
-        let Some(RealCredential::OAuth { refresh_token, scopes, .. }) = issued else {
+        let Some(Credential::OAuth { refresh_token, scopes, .. }) = issued else {
             panic!("expected an OAuth credential");
         };
         assert_eq!(refresh_token.0, "real-refresh");
