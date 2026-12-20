@@ -5,7 +5,7 @@
 //! A login URL whose `redirect_uri` is `http://localhost:<port>` gets that port forwarded from
 //! the Mac into the sandbox's own loopback, where the agent's callback server listens.
 
-use std::io::{self, Read, Write};
+use std::io;
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use http::Uri;
 
+use super::host_http::{read_request, respond};
 use crate::egress::Egress;
 
 const MAX_REQUEST_BYTES: usize = 8 * 1024;
-const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MIN_OPEN_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a login's callback port stays forwarded.
 const CALLBACK_FORWARD_DURATION: Duration = Duration::from_secs(300);
@@ -36,7 +36,9 @@ pub(super) fn serve(bind: SocketAddr, egress: &Egress) {
         else {
             continue;
         };
-        let status = match read_url(&mut stream).and_then(|url| validate_url(&url).map(|()| url)) {
+        let url = read_request(&mut stream, MAX_REQUEST_BYTES)
+            .and_then(|request| Ok(String::from_utf8(request.body)?));
+        let status = match url.and_then(|url| validate_url(&url).map(|()| url)) {
             Err(_) => "400 Bad Request",
             Ok(_) if last_open.is_some_and(|last| last.elapsed() < MIN_OPEN_INTERVAL) => {
                 "429 Too Many Requests"
@@ -55,35 +57,7 @@ pub(super) fn serve(bind: SocketAddr, egress: &Egress) {
                 if open_in_browser(&url) { "204 No Content" } else { "502 Bad Gateway" }
             }
         };
-        let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    }
-}
-
-/// The body of one HTTP request: the URL.
-fn read_url(stream: &mut TcpStream) -> Result<String> {
-    stream.set_read_timeout(Some(READ_TIMEOUT))?;
-    let mut request = Vec::new();
-    let mut chunk = [0; 1024];
-    loop {
-        let read = stream.read(&mut chunk)?;
-        ensure!(read > 0, "connection closed mid-request");
-        request.extend_from_slice(&chunk[..read]);
-        ensure!(request.len() <= MAX_REQUEST_BYTES, "request too large");
-        let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
-            continue;
-        };
-        let head = std::str::from_utf8(&request[..end])?;
-        let length: usize = head
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().ok())?
-            })
-            .context("no Content-Length")?;
-        let body = end + 4;
-        if request.len() >= body + length {
-            return Ok(String::from_utf8(request[body..body + length].to_vec())?);
-        }
+        respond(&mut stream, status, "text/plain", b"");
     }
 }
 

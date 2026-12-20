@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use super::sandbox::{Sandboxes, Workspace};
-use super::{OPEN_URL_PORT, PROXY_PORT, DaemonReply, DaemonRequest, launchd, open_url};
+use super::{CLIPBOARD_PORT, OPEN_URL_PORT, PROXY_PORT, DaemonReply, DaemonRequest, clipboard, launchd, open_url};
 use crate::egress::Egress;
 use crate::paths;
 
@@ -37,6 +37,10 @@ pub fn run() -> Result<()> {
     {
         let egress = egress.clone();
         thread::spawn(move || open_url::serve(SocketAddr::from((any, OPEN_URL_PORT)), &egress));
+    }
+    {
+        let egress = egress.clone();
+        thread::spawn(move || clipboard::serve(SocketAddr::from((any, CLIPBOARD_PORT)), &egress));
     }
     {
         let sandboxes = sandboxes.clone();

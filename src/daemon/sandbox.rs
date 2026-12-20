@@ -13,12 +13,46 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 
-use super::{ContainerState, OPEN_URL_PORT, PROXY_PORT, SandboxStatus, mirror};
+use super::{CLIPBOARD_PORT, ContainerState, OPEN_URL_PORT, PROXY_PORT, SandboxStatus, mirror};
 use crate::agent::{self, Mount, StartMode};
 use crate::egress::{Egress, Subnet};
 use crate::paths;
 use crate::registry::{self, Sandbox};
 use crate::shell::quote;
+
+/// The agent's clipboard tools: `xclip`, `wl-paste`, `wl-copy` link to it. Answered by the daemon:
+/// the Mac clipboard's image for a paste, the Mac clipboard for a copy. Text reads aren't served:
+/// text pastes through the terminal.
+const CLIPBOARD_HELPER: &str = r#"#!/bin/sh
+url="$CONTAINER_SANDBOX_CLIPBOARD"
+image() { curl -sf --noproxy '*' -m 10 -H 'Content-Type: application/json' -d '{"type":"image/png"}' "$url/clipboard"; }
+types() { [ "$(image | head -c 1 | wc -c)" -gt 0 ] && echo image/png; }
+copy() { curl -sf --noproxy '*' -m 10 -H 'Content-Type: text/plain; charset=utf-8' --data-binary @- "$url/clipboard-write" >/dev/null; }
+read_type() {
+  case "$1" in
+    TARGETS|list) types || exit 1 ;;
+    image/png|image/*) data=$(image | base64) && [ -n "$data" ] && printf '%s' "$data" | base64 -d || exit 1 ;;
+    *) exit 1 ;;
+  esac
+}
+type="" output=""
+case "$(basename "$0")" in
+  xclip)
+    while [ "$#" -gt 0 ]; do
+      case "$1" in -t|-target) type="$2"; shift ;; -o|-out) output=1 ;; esac
+      shift
+    done
+    if [ -n "$output" ]; then read_type "${type:-text/plain}"; else copy; fi ;;
+  wl-paste)
+    while [ "$#" -gt 0 ]; do
+      case "$1" in -l|--list-types) type=list ;; -t|--type) type="$2"; shift ;; esac
+      shift
+    done
+    read_type "${type:-text/plain}" ;;
+  wl-copy)
+    if [ "$#" -gt 0 ] && [ "${1#-}" = "$1" ]; then printf '%s' "$*" | copy; else copy; fi ;;
+esac
+"#;
 
 /// Where `paths::sandbox_dir(id)` appears in the container.
 const CONTAINER_MOUNT_DIR: &str = "/mnt/container-sandbox";
@@ -57,7 +91,7 @@ impl Sandboxes {
         };
         sandboxes.reconcile()?;
         for sandbox in registry::list()? {
-            write_ca_and_helper(&sandbox.id, sandboxes.egress.ca_cert_pem())?;
+            write_ca_and_helpers(&sandbox.id, sandboxes.egress.ca_cert_pem())?;
         }
         Ok(sandboxes)
     }
@@ -166,8 +200,10 @@ impl Sandboxes {
             setting_mounts(&sandbox).into_iter().partition(|mount| mount.read_only);
         point_links(&id, &read_write)?;
         sync_settings(&id, &read_only)?;
+        let (_, gateway) = network_subnet_and_gateway(&network_name(&id))?;
         let script = format!(
-            "export PATH={CONTAINER_MOUNT_DIR}/bin:$PATH\n{}{}",
+            "export PATH={CONTAINER_MOUNT_DIR}/bin:$PATH\n{}{}{}",
+            clipboard_bridge(gateway),
             setting_links(&read_only),
             provider.startup_script(&mode)
         );
@@ -274,7 +310,7 @@ impl Sandboxes {
         run_container(&["network", "create", "--internal", &network])?;
         let created = (|| {
             let (_, gateway) = network_subnet_and_gateway(&network)?;
-            write_ca_and_helper(id, self.egress.ca_cert_pem())?;
+            write_ca_and_helpers(id, self.egress.ca_cert_pem())?;
             let sandbox = Sandbox {
                 id: id.to_owned(),
                 agent: agent.to_owned(),
@@ -347,13 +383,21 @@ impl Sandboxes {
 }
 
 /// The CA and the open-url helper in the sandbox's mounted dir.
-fn write_ca_and_helper(id: &str, ca_pem: &str) -> Result<()> {
+fn write_ca_and_helpers(id: &str, ca_pem: &str) -> Result<()> {
     let dir = paths::sandbox_dir(id)?;
     std::fs::create_dir_all(dir.join("bin"))?;
     std::fs::write(dir.join("ca.pem"), ca_pem)?;
     let helper = dir.join("bin/xdg-open");
     std::fs::write(&helper, OPEN_URL_HELPER)?;
     std::fs::set_permissions(helper, Permissions::from_mode(0o755))?;
+    let clipboard = dir.join("bin/clipboard");
+    std::fs::write(&clipboard, CLIPBOARD_HELPER)?;
+    std::fs::set_permissions(&clipboard, Permissions::from_mode(0o755))?;
+    for name in ["xclip", "wl-paste", "wl-copy"] {
+        let link = dir.join("bin").join(name);
+        let _ = std::fs::remove_file(&link);
+        symlink("clipboard", link)?;
+    }
     Ok(())
 }
 
@@ -460,6 +504,20 @@ fn sync_settings(id: &str, read_only: &[Mount]) -> Result<()> {
 fn mirror_path(id: &str, container: &Path) -> Result<PathBuf> {
     let relative = container.strip_prefix("/").unwrap_or(container);
     Ok(paths::settings_mirror_dir(id)?.join(relative))
+}
+
+/// Shell lines giving the agent the Mac's clipboard (images in, text out), for both ways agents read it:
+/// - running `xclip` / `wl-paste` (Claude): the helpers in `bin/`, pointed at the daemon
+/// - natively over Wayland (`arboard`): Docker's `clipboard-bridge`, if the image has it
+fn clipboard_bridge(gateway: Ipv4Addr) -> String {
+    let url = format!("http://{gateway}:{CLIPBOARD_PORT}/_sbx");
+    format!(
+        "export CONTAINER_SANDBOX_CLIPBOARD={url}\n\
+         export XDG_RUNTIME_DIR=/tmp/xdg-runtime WAYLAND_DISPLAY=wayland-0\n\
+         export CLIPBOARD_BRIDGE_PROXY_URL={url}/clipboard CLIPBOARD_BRIDGE_WRITE_PROXY_URL={url}/clipboard-write\n\
+         mkdir -p -m 700 \"$XDG_RUNTIME_DIR\"\n\
+         if command -v clipboard-bridge >/dev/null; then clipboard-bridge >/dev/null 2>&1 & fi\n"
+    )
 }
 
 /// Shell lines linking each read-only setting into place, from the mounted mirror.

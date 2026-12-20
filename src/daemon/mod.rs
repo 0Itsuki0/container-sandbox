@@ -5,9 +5,12 @@
 //! - `client`: the CLI side
 //! - `launchd`: the daemon's launchd job and socket
 //! - `service`: the daemon process
-//! - `sandbox`, `mirror`, `open_url`: what the daemon does
+//! - `sandbox`, `mirror`, `open_url`, `clipboard`: what the daemon does
+//! - `host_http`: the HTTP the open-url and clipboard listeners speak
 
 mod client;
+mod clipboard;
+mod host_http;
 mod launchd;
 mod mirror;
 mod open_url;
@@ -31,6 +34,8 @@ pub use service::run;
 const PROXY_PORT: u16 = 3128;
 /// The open-url listener, next to the proxy.
 const OPEN_URL_PORT: u16 = 3129;
+/// The clipboard listener, for the container's `clipboard-bridge`.
+const CLIPBOARD_PORT: u16 = 3130;
 
 #[derive(Serialize, Deserialize)]
 pub enum DaemonRequest {
