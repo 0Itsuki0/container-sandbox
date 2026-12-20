@@ -80,7 +80,7 @@ impl AgentProvider for Claude {
         }
         // Attached only: files dropped into the terminal, fetched from the Mac before the prompt runs.
         // Inline, on top of the user's settings (theirs are a read-only mirror).
-        let command = r#"sh -c 'command -v python3 >/dev/null 2>&1 && exec python3 "$1" || exec python "$1"' _ "$CONTAINER_SANDBOX_HOST_PATHS_HOOK""#;
+        let command = r#"sh -c 'command -v python3 >/dev/null 2>&1 && exec python3 "$1" || exec python "$1"' _ "$CONTAINER_SANDBOX_FILE_REQUEST_HOOK""#;
         let settings = json!({"hooks": {"UserPromptSubmit": [{"hooks": [
             {"type": "command", "command": command, "timeout": 130}
         ]}]}});
@@ -505,7 +505,7 @@ mod tests {
             .unwrap();
         let json: Value = serde_json::from_slice(&output.stdout).unwrap();
         let command = json["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"].as_str().unwrap();
-        assert!(command.ends_with(r#"_ "$CONTAINER_SANDBOX_HOST_PATHS_HOOK""#));
+        assert!(command.ends_with(r#"_ "$CONTAINER_SANDBOX_FILE_REQUEST_HOOK""#));
     }
 
     #[test]

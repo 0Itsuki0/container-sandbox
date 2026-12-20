@@ -3,58 +3,20 @@
 
 use std::collections::HashMap;
 use std::os::unix::fs::symlink;
-use std::fs::Permissions;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 
-use super::{CLIPBOARD_PORT, CLIPBOARD_READ_PATH, CLIPBOARD_WRITE_PATH, ContainerState, HOST_PATHS_PORT, OPEN_URL_PORT, PROXY_PORT, SandboxStatus, mirror};
+use super::{ContainerState, PROXY_PORT, SandboxStatus, host_listeners, mirror};
 use crate::agent::{self, Mount, StartMode};
 use crate::egress::{Egress, Subnet};
 use crate::paths;
 use crate::registry::{self, Sandbox};
 use crate::shell::quote;
-
-/// The agent's clipboard tools: `xclip`, `wl-paste`, `wl-copy` link to it. Answered by the daemon:
-/// the Mac clipboard's image for a paste, the Mac clipboard for a copy. Text reads aren't served:
-/// text pastes through the terminal.
-const CLIPBOARD_HELPER: &str = r#"#!/bin/sh
-image() { curl -sf --noproxy '*' -m 10 -H 'Content-Type: application/json' -d '{"type":"image/png"}' "$CLIPBOARD_BRIDGE_PROXY_URL"; }
-types() { [ "$(image | head -c 1 | wc -c)" -gt 0 ] && echo image/png; }
-copy() { curl -sf --noproxy '*' -m 10 -H 'Content-Type: text/plain; charset=utf-8' --data-binary @- "$CLIPBOARD_BRIDGE_WRITE_PROXY_URL" >/dev/null; }
-read_type() {
-  case "$1" in
-    TARGETS|list) types || exit 1 ;;
-    image/png|image/*) data=$(image | base64) && [ -n "$data" ] && printf '%s' "$data" | base64 -d || exit 1 ;;
-    *) exit 1 ;;
-  esac
-}
-type="" output=""
-case "$(basename "$0")" in
-  xclip)
-    while [ "$#" -gt 0 ]; do
-      case "$1" in -t|-target) type="$2"; shift ;; -o|-out) output=1 ;; esac
-      shift
-    done
-    if [ -n "$output" ]; then read_type "${type:-text/plain}"; else copy; fi ;;
-  wl-paste)
-    while [ "$#" -gt 0 ]; do
-      case "$1" in -l|--list-types) type=list ;; -t|--type) type="$2"; shift ;; esac
-      shift
-    done
-    read_type "${type:-text/plain}" ;;
-  wl-copy)
-    if [ "$#" -gt 0 ] && [ "${1#-}" = "$1" ]; then printf '%s' "$*" | copy; else copy; fi ;;
-esac
-"#;
-
-/// The agent's prompt hook: files the prompt names on the Mac, copied into the container.
-const HOST_PATHS_HOOK: &str = include_str!("host_paths_hook.py");
 
 /// Where `paths::sandbox_dir(id)` appears in the container.
 const CONTAINER_MOUNT_DIR: &str = "/mnt/container-sandbox";
@@ -62,28 +24,12 @@ const CONTAINER_MOUNT_DIR: &str = "/mnt/container-sandbox";
 const START_SCRIPT: &str = "start.sh";
 /// In `paths::sandbox_dir(id)`: the egress proxy's CA, trusted by the agent.
 const CA_CERT: &str = "ca.pem";
-/// In `paths::sandbox_dir(id)`: the helpers, first on the agent's `PATH`.
+/// In `paths::sandbox_dir(id)`: the host listeners' helpers, first on the agent's `PATH`.
 const BIN_DIR: &str = "bin";
-/// In `BIN_DIR`: `OPEN_URL_HELPER`, under the name programs run to open a URL.
-const OPEN_URL_HELPER_FILE: &str = "xdg-open";
-/// In `BIN_DIR`: `CLIPBOARD_HELPER`; the clipboard tools link to it.
-const CLIPBOARD_HELPER_FILE: &str = "clipboard";
-/// In `BIN_DIR`, linked to `CLIPBOARD_HELPER_FILE`: the tools agents run to read and write the clipboard.
-const CLIPBOARD_TOOLS: [&str; 3] = ["xclip", "wl-paste", "wl-copy"];
-/// In `BIN_DIR`: `HOST_PATHS_HOOK`.
-const HOST_PATHS_HOOK_FILE: &str = "host-paths.py";
 /// Where `paths::read_only_mirror_dir(id)` appears in the container, read-only.
 const CONTAINER_READ_ONLY_SETTINGS_DIR: &str = "/mnt/container-sandbox-settings";
 /// Where each read-write setting's mount source appears in the container, at its path in the config dir.
 const CONTAINER_READ_WRITE_SETTINGS_DIR: &str = "/mnt/container-sandbox-read-write-settings";
-
-/// Asks the host to open one http(s) URL. Installed as `xdg-open` and set as `BROWSER`.
-const OPEN_URL_HELPER: &str = r#"#!/bin/sh
-[ "$#" -eq 1 ] || { echo "usage: xdg-open URL" >&2; exit 2; }
-curl -sf --noproxy '*' -m 5 --data-binary "$1" "$CONTAINER_SANDBOX_OPEN_URL" >/dev/null && exit 0
-echo "Open this URL: $1" >&2
-exit 1
-"#;
 
 /// The host directory mounted into a sandbox, at the same path; its parents are empty placeholders.
 /// With the agent's host config dir, whose settings are shared alongside it.
@@ -199,10 +145,10 @@ impl Sandboxes {
         repoint_mount_sources(&id, &read_write)?;
         mirror_read_only_settings(&id, &read_only)?;
         let (_, gateway) = network_subnet_and_gateway(&network_name(&id))?;
+        let bin = bin_dir_in_container();
         let script = format!(
-            "export PATH={CONTAINER_MOUNT_DIR}/{BIN_DIR}:$PATH\n{}{}{}{}",
-            clipboard_setup(gateway),
-            host_paths_setup(gateway),
+            "export PATH={bin}:$PATH\n{}{}{}",
+            host_listeners::start_script_lines(gateway, &bin),
             setting_symlink_lines(provider.config_dir_in_container(), &read_only, &read_write),
             provider.startup_script(&mode, session_id)
         );
@@ -377,19 +323,7 @@ fn write_ca_and_helpers(id: &str, ca_pem: &str) -> Result<()> {
     let bin = dir.join(BIN_DIR);
     std::fs::create_dir_all(&bin)?;
     std::fs::write(dir.join(CA_CERT), ca_pem)?;
-    for (file, content) in [
-        (OPEN_URL_HELPER_FILE, OPEN_URL_HELPER),
-        (CLIPBOARD_HELPER_FILE, CLIPBOARD_HELPER),
-        (HOST_PATHS_HOOK_FILE, HOST_PATHS_HOOK),
-    ] {
-        std::fs::write(bin.join(file), content)?;
-        std::fs::set_permissions(bin.join(file), Permissions::from_mode(0o755))?;
-    }
-    for tool in CLIPBOARD_TOOLS {
-        let link = bin.join(tool);
-        let _ = std::fs::remove_file(&link);
-        symlink(CLIPBOARD_HELPER_FILE, link)?;
-    }
+    host_listeners::write_helpers(&bin)?;
     Ok(())
 }
 
@@ -417,9 +351,8 @@ fn create_container(
         format!("https_proxy={proxy}"),
         format!("http_proxy={proxy}"),
         format!("NODE_EXTRA_CA_CERTS={CONTAINER_MOUNT_DIR}/{CA_CERT}"),
-        format!("BROWSER={CONTAINER_MOUNT_DIR}/{BIN_DIR}/{OPEN_URL_HELPER_FILE}"),
-        format!("CONTAINER_SANDBOX_OPEN_URL=http://{gateway}:{OPEN_URL_PORT}"),
     ];
+    let env = [env.to_vec(), host_listeners::container_env(gateway, &bin_dir_in_container())].concat();
     let start = format!("{CONTAINER_MOUNT_DIR}/{START_SCRIPT}");
     let mut args = vec!["create", "-t", "-i", "--name", id, "--network", network];
     args.extend(["--cap-drop", "NET_RAW", "-v", &mount]);
@@ -503,28 +436,6 @@ fn read_only_mirror_path(id: &str, in_config_dir: &Path) -> Result<PathBuf> {
     Ok(paths::read_only_mirror_dir(id)?.join(in_config_dir))
 }
 
-/// Shell lines giving the agent the Mac's clipboard (images in, text out), for both ways agents read it:
-/// - running `xclip` / `wl-paste` (Claude): the helpers in `bin/`, pointed at the daemon
-/// - natively over Wayland (`arboard`): Docker's `clipboard-bridge`, if the image has it
-fn clipboard_setup(gateway: Ipv4Addr) -> String {
-    let url = format!("http://{gateway}:{CLIPBOARD_PORT}");
-    // Both read by `clipboard-bridge` and by `CLIPBOARD_HELPER`.
-    format!(
-        "export CLIPBOARD_BRIDGE_PROXY_URL={url}{CLIPBOARD_READ_PATH} CLIPBOARD_BRIDGE_WRITE_PROXY_URL={url}{CLIPBOARD_WRITE_PATH}\n\
-         export XDG_RUNTIME_DIR=/tmp/xdg-runtime WAYLAND_DISPLAY=wayland-0\n\
-         mkdir -p -m 700 \"$XDG_RUNTIME_DIR\"\n\
-         if command -v clipboard-bridge >/dev/null; then clipboard-bridge >/dev/null 2>&1 & fi\n"
-    )
-}
-
-/// Shell lines telling the agent's prompt hook where it is and where to ask.
-fn host_paths_setup(gateway: Ipv4Addr) -> String {
-    format!(
-        "export CONTAINER_SANDBOX_HOST_PATHS=http://{gateway}:{HOST_PATHS_PORT}/host-paths\n\
-         export CONTAINER_SANDBOX_HOST_PATHS_HOOK={CONTAINER_MOUNT_DIR}/{BIN_DIR}/{HOST_PATHS_HOOK_FILE}\n"
-    )
-}
-
 /// Shell lines symlinking each setting into the agent's config dir (`config_dir`, a shell
 /// expression resolved in the container), from where it's mounted: the read-only mirror, or the
 /// read-write mount. A read-only one missing on the host yet is symlinked too: it appears once the
@@ -545,6 +456,11 @@ fn setting_symlink_lines(config_dir: &str, read_only: &[Mount], read_write: &[Mo
         }
     }
     lines
+}
+
+/// `BIN_DIR`, as the container sees it.
+fn bin_dir_in_container() -> String {
+    format!("{CONTAINER_MOUNT_DIR}/{BIN_DIR}")
 }
 
 fn network_name(id: &str) -> String {

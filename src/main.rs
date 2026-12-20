@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use command::{Command, DaemonCommand};
 use container_sandbox::agent;
-use container_sandbox::daemon::{self, DaemonReply, DaemonRequest};
+use container_sandbox::daemon::{self, DaemonResponse, DaemonRequest};
 
 mod command;
 
@@ -78,9 +78,9 @@ fn run(agent: String, name: Option<String>, detach: Option<String>, read_only: b
         read_only,
         config_home,
     };
-    let (session, reply) = daemon::open_session(daemon::connect_to_daemon()?, &request)?;
-    let DaemonReply::RunPrepared { id, running } = reply else {
-        bail!("unexpected reply from the daemon");
+    let (session, response) = daemon::open_session(daemon::connect_to_daemon()?, &request)?;
+    let DaemonResponse::RunPrepared { id, running } = response else {
+        bail!("unexpected response from the daemon");
     };
 
     if detach.is_some() {
@@ -132,10 +132,10 @@ fn send_request(request: DaemonRequest) -> Result<()> {
 }
 
 fn ls() -> Result<()> {
-    let (session, reply) = daemon::open_session(daemon::connect_to_daemon()?, &DaemonRequest::List)?;
+    let (session, response) = daemon::open_session(daemon::connect_to_daemon()?, &DaemonRequest::List)?;
     daemon::close_session(session);
-    let DaemonReply::Sandboxes(sandboxes) = reply else {
-        bail!("unexpected reply from the daemon");
+    let DaemonResponse::Sandboxes(sandboxes) = response else {
+        bail!("unexpected response from the daemon");
     };
     println!("{:<38} {:<8} {:<9} {:<17} WORKSPACE", "SANDBOX", "AGENT", "STATUS", "CREATED");
     for sandbox in sandboxes {
@@ -178,10 +178,10 @@ fn print_daemon_status() -> Result<()> {
 
 /// Sandbox `id`'s config home in the registry; `None` for a new sandbox, or one made before it was kept.
 fn registered_config_home(id: &str) -> Result<Option<PathBuf>> {
-    let (session, reply) = daemon::open_session(daemon::connect_to_daemon()?, &DaemonRequest::List)?;
+    let (session, response) = daemon::open_session(daemon::connect_to_daemon()?, &DaemonRequest::List)?;
     daemon::close_session(session);
-    let DaemonReply::Sandboxes(sandboxes) = reply else {
-        bail!("unexpected reply from the daemon");
+    let DaemonResponse::Sandboxes(sandboxes) = response else {
+        bail!("unexpected response from the daemon");
     };
     Ok(sandboxes
         .into_iter()

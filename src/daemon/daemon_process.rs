@@ -1,20 +1,20 @@
-//! The daemon process: serves CLI connections, runs the proxy and open-url, keeps settings synced.
-//! Exits once no connection is open and no sandbox container runs, for `IDLE_EXIT`.
+//! The daemon process, both ends: started, stopped and asked for its status; each command's
+//! connection to it; and the process itself, which serves those connections, runs the proxy and the
+//! host listeners, and keeps settings synced. It exits once no connection is open and no sandbox
+//! container runs, for `IDLE_EXIT`.
 
 use std::io::{self, BufRead, BufReader, Write};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr};
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow};
 
 use super::sandbox::{Sandboxes, Workspace};
-use super::{
-    CLIPBOARD_PORT, DaemonReply, DaemonRequest, HOST_PATHS_PORT, OPEN_URL_PORT, PROXY_PORT, clipboard,
-    host_paths, launchd, open_url,
-};
+use super::{DaemonRequest, DaemonResponse, PROXY_PORT, host_listeners, launchd};
 use crate::egress::Egress;
 use crate::paths;
 
@@ -27,6 +27,74 @@ const RUNNING_CHECK: Duration = Duration::from_secs(2);
 /// How often the host's read-only settings are checked for changes.
 const SETTINGS_SYNC: Duration = Duration::from_secs(1);
 
+/// One CLI command's connection to the daemon, until `close_session`.
+pub struct Session {
+    connection: UnixStream,
+}
+
+/// Send `request` over `connection`; returns the session and the daemon's response.
+pub fn open_session(mut connection: UnixStream, request: &DaemonRequest) -> Result<(Session, DaemonResponse)> {
+    writeln!(connection, "{}", serde_json::to_string(request)?)?;
+    let mut line = String::new();
+    BufReader::new(&connection).read_line(&mut line)?;
+    match serde_json::from_str(&line).context("no response from the daemon")? {
+        DaemonResponse::Error(error) => Err(anyhow!(error)),
+        response => Ok((Session { connection }, response)),
+    }
+}
+
+/// End the session. If the CLI is killed instead, the OS closes the connection.
+pub fn close_session(session: Session) {
+    let _ = session.connection.shutdown(Shutdown::Both);
+}
+
+/// Connect to the daemon. launchd starts it on the first connection;
+/// its job is registered first if it isn't, or if it points at another binary.
+pub fn connect_to_daemon() -> Result<UnixStream> {
+    launchd::register_job()?;
+    let socket = paths::daemon_socket()?;
+    UnixStream::connect(&socket).with_context(|| format!("connecting to {}", socket.display()))
+}
+
+/// Start the daemon now, setting its job up first if needed.
+pub fn start_daemon() -> Result<()> {
+    launchd::register_job()?;
+    launchd::kickstart()
+}
+
+/// Stop the running daemon, and its running sandboxes first: they can't work without it
+/// (a restarted daemon has a new CA, and no routes or credentials for them).
+/// The next command starts the daemon again.
+/// A running sandbox refuses it (nothing stopped) unless `force`: it would lose its work in progress.
+pub fn stop_daemon(force: bool) -> Result<()> {
+    if launchd::pid()?.is_none() {
+        return Ok(());
+    }
+    let (session, _) = open_session(connect_to_daemon()?, &DaemonRequest::StopAll { force })?;
+    close_session(session);
+    launchd::kill()
+}
+
+pub struct DaemonStatus {
+    /// Its process, while it runs.
+    pub pid: Option<u32>,
+    pub socket: PathBuf,
+    pub log: PathBuf,
+}
+
+pub fn daemon_status() -> Result<DaemonStatus> {
+    Ok(DaemonStatus {
+        pid: launchd::pid()?,
+        socket: paths::daemon_socket()?,
+        log: paths::daemon_log()?,
+    })
+}
+
+/// The daemon's log.
+pub fn log_path() -> Result<PathBuf> {
+    paths::daemon_log()
+}
+
 /// Run the daemon until it's idle for `IDLE_EXIT`. Started by launchd, which owns its socket and
 /// runs one instance at a time.
 pub fn run() -> Result<()> {
@@ -37,18 +105,7 @@ pub fn run() -> Result<()> {
     let any = Ipv4Addr::UNSPECIFIED;
     let egress = Arc::new(Egress::start(SocketAddr::from((any, PROXY_PORT)))?);
     let sandboxes = Arc::new(Sandboxes::load(egress.clone())?);
-    {
-        let egress = egress.clone();
-        thread::spawn(move || open_url::serve(SocketAddr::from((any, OPEN_URL_PORT)), &egress));
-    }
-    {
-        let egress = egress.clone();
-        thread::spawn(move || clipboard::serve(SocketAddr::from((any, CLIPBOARD_PORT)), &egress));
-    }
-    {
-        let egress = egress.clone();
-        thread::spawn(move || host_paths::serve(SocketAddr::from((any, HOST_PATHS_PORT)), &egress));
-    }
+    host_listeners::start(&egress);
     {
         let sandboxes = sandboxes.clone();
         thread::spawn(move || {
@@ -105,22 +162,22 @@ fn start_connection(
     Ok(())
 }
 
-/// One request, its reply, then wait until the CLI closes the connection.
+/// One request, its response, then wait until the CLI closes the connection.
 fn serve_connection(sandboxes: &Sandboxes, connection: UnixStream) -> Result<()> {
     let mut reader = BufReader::new(connection.try_clone()?);
     let mut line = String::new();
     reader.read_line(&mut line)?;
-    let reply = match handle_request(sandboxes, serde_json::from_str(&line)?) {
-        Ok(reply) => reply,
-        Err(error) => DaemonReply::Error(format!("{error:#}")),
+    let response = match handle_request(sandboxes, serde_json::from_str(&line)?) {
+        Ok(response) => response,
+        Err(error) => DaemonResponse::Error(format!("{error:#}")),
     };
-    writeln!(&connection, "{}", serde_json::to_string(&reply)?)?;
+    writeln!(&connection, "{}", serde_json::to_string(&response)?)?;
     // Blocks until the CLI is done (or killed).
     let _ = reader.read_line(&mut line);
     Ok(())
 }
 
-fn handle_request(sandboxes: &Sandboxes, request: DaemonRequest) -> Result<DaemonReply> {
+fn handle_request(sandboxes: &Sandboxes, request: DaemonRequest) -> Result<DaemonResponse> {
     Ok(match request {
         DaemonRequest::PrepareRun {
             name,
@@ -143,24 +200,24 @@ fn handle_request(sandboxes: &Sandboxes, request: DaemonRequest) -> Result<Daemo
                 detach.as_deref(),
                 &workspace,
             )?;
-            DaemonReply::RunPrepared { id, running }
+            DaemonResponse::RunPrepared { id, running }
         }
         DaemonRequest::Stop { id } => {
             sandboxes.stop(&id)?;
-            DaemonReply::Done
+            DaemonResponse::Done
         }
         DaemonRequest::StopAll { force } => {
             sandboxes.stop_all(force)?;
-            DaemonReply::Done
+            DaemonResponse::Done
         }
         DaemonRequest::Rm { id } => {
             sandboxes.rm(&id)?;
-            DaemonReply::Done
+            DaemonResponse::Done
         }
         DaemonRequest::Prune => {
             sandboxes.prune()?;
-            DaemonReply::Done
+            DaemonResponse::Done
         }
-        DaemonRequest::List => DaemonReply::Sandboxes(sandboxes.ls()?),
+        DaemonRequest::List => DaemonResponse::Sandboxes(sandboxes.ls()?),
     })
 }

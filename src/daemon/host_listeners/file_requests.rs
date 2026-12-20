@@ -1,5 +1,5 @@
 //! Files from the Mac named in a sandbox prompt: a path dropped into the terminal only types the path,
-//! which doesn't exist in the container. The agent's prompt hook (`host_paths_hook.py`) finds the
+//! which doesn't exist in the container. The agent's prompt hook (`file_request_hook.py`) finds the
 //! absolute paths in the prompt, keeps those missing in the container (only it knows what it has:
 //! copied earlier, its own files such as `/usr/bin/env`) and posts them here, one per line. The ones
 //! on the Mac, outside the workspace, are asked for in a dialog; if allowed, they go back as a tar
@@ -9,15 +9,35 @@
 
 use std::collections::BTreeSet;
 use std::io::{self, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, ensure};
 
-use super::host_http::{read_request, respond};
+use super::http::{read_request, respond};
+use super::write_executable;
 use crate::egress::Egress;
 use crate::registry;
+
+/// The listener's port.
+pub(super) const PORT: u16 = 3131;
+/// The agent's prompt hook: files the prompt names on the Mac, copied into the container.
+const HOOK: &str = include_str!("file_request_hook.py");
+/// In the sandbox's `bin` dir: `HOOK`.
+const HOOK_FILE: &str = "file-request-hook.py";
+
+pub(super) fn write_helpers(bin: &Path) -> Result<()> {
+    write_executable(&bin.join(HOOK_FILE), HOOK)
+}
+
+/// Lines telling the agent's prompt hook where it is and where to ask.
+pub(super) fn start_script_lines(gateway: Ipv4Addr, bin_in_container: &str) -> String {
+    format!(
+        "export CONTAINER_SANDBOX_FILE_REQUESTS=http://{gateway}:{PORT}\n\
+         export CONTAINER_SANDBOX_FILE_REQUEST_HOOK={bin_in_container}/{HOOK_FILE}\n"
+    )
+}
 
 /// The paths the hook sends.
 const MAX_REQUEST_BYTES: usize = 4 << 20;
@@ -30,7 +50,7 @@ const DIALOG_TIMEOUT_SECONDS: u32 = 60;
 pub(super) fn serve(bind: SocketAddr, egress: &Egress) {
     let listener = match TcpListener::bind(bind) {
         Ok(listener) => listener,
-        Err(error) => return eprintln!("host-paths: cannot listen on {bind}: {error}"),
+        Err(error) => return eprintln!("file requests: cannot listen on {bind}: {error}"),
     };
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
@@ -38,14 +58,14 @@ pub(super) fn serve(bind: SocketAddr, egress: &Egress) {
         else {
             continue;
         };
-        if let Err(error) = answer(&mut stream, &sandbox_id) {
-            eprintln!("host-paths for {sandbox_id} failed: {error:#}");
+        if let Err(error) = handle_file_request(&mut stream, &sandbox_id) {
+            eprintln!("file requests from {sandbox_id} failed: {error:#}");
             respond(&mut stream, "500 Internal Server Error", "text/plain", b"");
         }
     }
 }
 
-fn answer(stream: &mut TcpStream, sandbox_id: &str) -> Result<()> {
+fn handle_file_request(stream: &mut TcpStream, sandbox_id: &str) -> Result<()> {
     let request = read_request(stream, MAX_REQUEST_BYTES)?;
     let requested = String::from_utf8(request.body)?;
     let workspace = registry::list()?
@@ -61,7 +81,7 @@ fn answer(stream: &mut TcpStream, sandbox_id: &str) -> Result<()> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    if paths.is_empty() || !confirm(sandbox_id, &paths)? {
+    if paths.is_empty() || !ask_user_permission(sandbox_id, &paths)? {
         respond(stream, "200 OK", "application/x-tar", b"");
         return Ok(());
     }
@@ -71,7 +91,7 @@ fn answer(stream: &mut TcpStream, sandbox_id: &str) -> Result<()> {
 }
 
 /// Ask on the Mac. Unanswered within `DIALOG_TIMEOUT_SECONDS`: denied.
-fn confirm(sandbox_id: &str, paths: &[PathBuf]) -> Result<bool> {
+fn ask_user_permission(sandbox_id: &str, paths: &[PathBuf]) -> Result<bool> {
     let list: Vec<String> = paths.iter().map(|path| path.display().to_string()).collect();
     let message = format!(
         "Sandbox {sandbox_id} asks for these files from this Mac:\n\n{}\n\nCopy them into the sandbox?",
@@ -80,18 +100,18 @@ fn confirm(sandbox_id: &str, paths: &[PathBuf]) -> Result<bool> {
     let script = format!(
         "display dialog {} with title \"container-sandbox\" buttons {{\"Deny\", \"Allow\"}} \
          default button \"Deny\" cancel button \"Deny\" giving up after {DIALOG_TIMEOUT_SECONDS}",
-        applescript_string(&message)
+        quote_for_applescript(&message)
     );
     let output = Command::new("/usr/bin/osascript")
         .args(["-e", &script])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()?;
-    let answer = String::from_utf8_lossy(&output.stdout);
-    Ok(answer.contains("button returned:Allow") && !answer.contains("gave up:true"))
+    let dialog_result = String::from_utf8_lossy(&output.stdout);
+    Ok(dialog_result.contains("button returned:Allow") && !dialog_result.contains("gave up:true"))
 }
 
-fn applescript_string(text: &str) -> String {
+fn quote_for_applescript(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
@@ -130,7 +150,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn escapes_applescript_strings() {
-        assert_eq!(applescript_string(r#"a "b" \c"#), r#""a \"b\" \\c""#);
+    fn quotes_for_applescript() {
+        assert_eq!(quote_for_applescript(r#"a "b" \c"#), r#""a \"b\" \\c""#);
     }
 }

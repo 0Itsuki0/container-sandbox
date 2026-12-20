@@ -7,6 +7,7 @@
 
 use std::io;
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,8 +15,33 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use http::Uri;
 
-use super::host_http::{read_request, respond};
+use super::http::{read_request, respond};
+use super::write_executable;
 use crate::egress::Egress;
+
+/// The listener's port, next to the proxy's.
+pub(super) const PORT: u16 = 3129;
+/// In the sandbox's `bin` dir: `HELPER`, under the name programs run to open a URL.
+const HELPER_FILE: &str = "xdg-open";
+/// Asks the host to open one http(s) URL. Installed as `xdg-open` and set as `BROWSER`.
+const HELPER: &str = r#"#!/bin/sh
+[ "$#" -eq 1 ] || { echo "usage: xdg-open URL" >&2; exit 2; }
+curl -sf --noproxy '*' -m 5 --data-binary "$1" "$CONTAINER_SANDBOX_OPEN_URL" >/dev/null && exit 0
+echo "Open this URL: $1" >&2
+exit 1
+"#;
+
+pub(super) fn write_helpers(bin: &Path) -> Result<()> {
+    write_executable(&bin.join(HELPER_FILE), HELPER)
+}
+
+/// `BROWSER`: the helper, for programs that open URLs that way. The helper's listener URL.
+pub(super) fn container_env(gateway: Ipv4Addr, bin_in_container: &str) -> Vec<String> {
+    vec![
+        format!("BROWSER={bin_in_container}/{HELPER_FILE}"),
+        format!("CONTAINER_SANDBOX_OPEN_URL=http://{gateway}:{PORT}"),
+    ]
+}
 
 const MAX_REQUEST_BYTES: usize = 8 * 1024;
 const MIN_OPEN_INTERVAL: Duration = Duration::from_secs(1);

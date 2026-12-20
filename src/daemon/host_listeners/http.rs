@@ -1,4 +1,4 @@
-//! The little HTTP the daemon's host-side listeners (open-url, clipboard) speak with sandboxes.
+//! The minimal HTTP the daemon's listeners on the host (open-url, clipboard, file requests) speak with sandboxes.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
