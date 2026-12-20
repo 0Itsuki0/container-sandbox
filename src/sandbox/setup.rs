@@ -2,6 +2,7 @@
 //! recreating its container when gone, its settings, and its scripts. A sandbox owns its container,
 //! network and folders.
 
+use std::ffi::OsString;
 use std::os::unix::fs::symlink;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ use serde::Deserialize;
 use super::container::{ContainerState, container_image, container_states, network_name, run_container};
 use super::registry::{self, Sandbox};
 use super::{lock, mirror};
-use crate::agent::{self, AgentProvider, Mount, StartMode};
+use crate::agent::{self, AgentProvider, Mount, Sharing, StartMode};
 use crate::egress::{PROXY_PORT, Subnet};
 use crate::paths;
 use crate::shell::quote;
@@ -32,6 +33,9 @@ const BIN_DIR: &str = "bin";
 const CONTAINER_READ_ONLY_SETTINGS_DIR: &str = "/mnt/container-sandbox-settings";
 /// Where each read-write setting's mount source appears in the container, at its path in the config dir.
 const CONTAINER_READ_WRITE_SETTINGS_DIR: &str = "/mnt/container-sandbox-read-write-settings";
+/// Where the sandbox's own config folder (`agent_config_dir`) appears in the container, read-write:
+/// the agent's config dir links to it. The shared settings are linked into it by the daemon.
+const CONTAINER_CONFIG_DIR: &str = "/mnt/container-sandbox-config";
 
 /// The host directory mounted into a sandbox, at the same path; its parents are empty placeholders.
 /// With the agent's host config dir, whose settings are shared alongside it.
@@ -133,10 +137,9 @@ pub(crate) fn prepare(
         Some(prompt) => StartMode::Detached { prompt },
         None => StartMode::Interactive,
     };
-    let (read_only, read_write): (Vec<Mount>, Vec<Mount>) =
-        setting_mounts(&sandbox).into_iter().partition(|mount| mount.read_only);
-    repoint_mount_sources(&name, &read_write)?;
-    mirror_read_only_settings(&name, &read_only)?;
+    // Linked before the agent starts: it creates some of these folders (`plugins`, `projects`) if
+    // missing, and a real one would win over the link (tested).
+    sync_settings(&sandbox)?;
     let (subnet, gateway) = network_subnet_and_gateway(&network_name(&name))?;
     let bin = bin_dir_in_container();
     let dir = paths::sandbox_dir(&name)?;
@@ -144,7 +147,7 @@ pub(crate) fn prepare(
     let start_script = format!(
         "export PATH={bin}:$PATH\n{}{}{}",
         services.start_script_lines(gateway, &bin),
-        setting_symlink_lines(provider.config_dir_in_container(), &read_only, &read_write),
+        config_dir_link_lines(provider.config_dir_in_container()),
         services.run_agent_lines(&format!("{CONTAINER_MOUNT_DIR}/{AGENT_SCRIPT}"))
     );
     std::fs::write(dir.join(START_SCRIPT), start_script)?;
@@ -159,16 +162,31 @@ pub(crate) fn refresh_ca_and_helpers(ca_pem: &str, services: &dyn HostServices) 
     Ok(())
 }
 
-/// Bring every sandbox's mirror up to date with the read-only settings of its config home.
-pub(crate) fn mirror_all_read_only_settings() {
+/// Bring every sandbox's settings up to date with its config home: the mirror, and the links in
+/// its own config folder. Live in a running sandbox: both are mounted.
+pub(crate) fn sync_all_settings() {
     let Ok(sandboxes) = registry::list() else { return };
     for sandbox in sandboxes {
-        let read_only: Vec<Mount> =
-            setting_mounts(&sandbox).into_iter().filter(|mount| mount.read_only).collect();
-        if let Err(error) = mirror_read_only_settings(&sandbox.name, &read_only) {
+        if let Err(error) = sync_settings(&sandbox) {
             eprintln!("settings sync for {} failed: {error:#}", sandbox.name);
         }
     }
+}
+
+/// `sandbox`'s mount sources, mirror and config-folder links, from its config home.
+fn sync_settings(sandbox: &Sandbox) -> Result<()> {
+    let mounts = setting_mounts(sandbox);
+    let (read_write, read_only): (Vec<Mount>, Vec<Mount>) =
+        mounts.iter().cloned().partition(|mount| mount.sharing == Sharing::ReadWrite);
+    repoint_mount_sources(&sandbox.name, &read_write)?;
+    mirror_read_only_settings(&sandbox.name, &read_only)?;
+    link_settings(&agent_config_dir(sandbox)?, &mounts)
+}
+
+/// `sandbox`'s own config folder for its agent, on the host: `sandbox-settings/<name>/<agent>/`.
+/// Its agent's config dir in the container links to it (`CONTAINER_CONFIG_DIR`).
+fn agent_config_dir(sandbox: &Sandbox) -> Result<PathBuf> {
+    Ok(paths::sandbox_settings_dir(&sandbox.name)?.join(&sandbox.agent))
 }
 
 /// A new sandbox: network, files, container, registry entry. Undone if any step fails: nothing
@@ -205,6 +223,7 @@ fn create(
         let _ = std::fs::remove_dir_all(paths::sandbox_dir(name)?);
         let _ = std::fs::remove_dir_all(paths::read_only_mirror_dir(name)?);
         let _ = std::fs::remove_dir_all(paths::mount_sources_dir(name)?);
+        let _ = std::fs::remove_dir_all(paths::sandbox_settings_dir(name)?);
         return Err(error);
     }
     Ok(sandbox)
@@ -248,9 +267,13 @@ fn create_container(sandbox: &Sandbox, image: &str, services: &dyn HostServices)
     let name = &sandbox.name;
     let network = network_name(name);
     let (_, gateway) = network_subnet_and_gateway(&network)?;
-    let read_write: Vec<Mount> =
-        setting_mounts(sandbox).into_iter().filter(|mount| !mount.read_only).collect();
+    let read_write: Vec<Mount> = setting_mounts(sandbox)
+        .into_iter()
+        .filter(|mount| mount.sharing == Sharing::ReadWrite)
+        .collect();
     repoint_mount_sources(name, &read_write)?;
+    let config = agent_config_dir(sandbox)?;
+    std::fs::create_dir_all(&config)?;
     let mount = format!("{}:{CONTAINER_MOUNT_DIR}", paths::sandbox_dir(name)?.display());
     let path = sandbox.workspace.display().to_string();
     // `--mount` separates its fields with commas.
@@ -272,13 +295,14 @@ fn create_container(sandbox: &Sandbox, image: &str, services: &dyn HostServices)
     let mut args = vec!["create", "-t", "-i", "--name", &sandbox.container_id, "--network", &network];
     args.extend(["--cap-drop", "NET_RAW", "-v", &mount]);
     args.extend(["--mount", &workspace_mount, "-w", &path]);
-    // Both symlinked into the agent's config dir by `start.sh`.
+    // The sandbox's own config folder, which the agent's config dir links to (`start.sh`), and
+    // the shared settings the daemon links into it.
     // Read-only settings: one mirror folder.
     // Read-write settings: each through its mount source, repointed before each start.
-    let mut volumes = vec![format!(
-        "{}:{CONTAINER_READ_ONLY_SETTINGS_DIR}:ro",
-        paths::read_only_mirror_dir(name)?.display()
-    )];
+    let mut volumes = vec![
+        format!("{}:{CONTAINER_CONFIG_DIR}", config.display()),
+        format!("{}:{CONTAINER_READ_ONLY_SETTINGS_DIR}:ro", paths::read_only_mirror_dir(name)?.display()),
+    ];
     for mount in &read_write {
         let source = mount_source_path(name, &mount.in_config_dir)?;
         let target = Path::new(CONTAINER_READ_WRITE_SETTINGS_DIR).join(&mount.in_config_dir);
@@ -351,26 +375,89 @@ fn read_only_mirror_path(name: &str, in_config_dir: &Path) -> Result<PathBuf> {
     Ok(paths::read_only_mirror_dir(name)?.join(in_config_dir))
 }
 
-/// Shell lines symlinking each setting into the agent's config dir (`config_dir`, a shell
-/// expression resolved in the container), from where it's mounted: the read-only mirror, or the
-/// read-write mount. A read-only one missing on the host yet is symlinked too: it appears once the
-/// host has it. A real file or folder already at the path is left alone.
-fn setting_symlink_lines(config_dir: &str, read_only: &[Mount], read_write: &[Mount]) -> String {
-    let mut lines = format!("config_dir=\"{config_dir}\"\n");
-    let mounted = [(CONTAINER_READ_ONLY_SETTINGS_DIR, read_only), (CONTAINER_READ_WRITE_SETTINGS_DIR, read_write)];
-    for (mount_dir, mounts) in mounted {
-        for mount in mounts {
-            let target = Path::new(mount_dir).join(&mount.in_config_dir).display().to_string();
-            let link = format!("\"$config_dir\"/{}", quote(&mount.in_config_dir.display().to_string()));
-            let parent = mount.in_config_dir.parent().unwrap_or(Path::new("")).display().to_string();
-            lines.push_str(&format!(
-                "mkdir -p \"$config_dir\"/{parent} && {{ [ -L {link} ] || [ ! -e {link} ]; }} && ln -sfn {target} {link}\n",
-                parent = quote(&parent),
-                target = quote(&target),
-            ));
+/// Shell lines making the agent's config dir (`config_dir`, a shell expression resolved in the
+/// container) a link to the sandbox's own config folder. The image's own folder, there at the first
+/// start, is moved in without overwriting, then replaced by the link (tested: no warning, the
+/// image's `~/.claude.json` still used).
+fn config_dir_link_lines(config_dir: &str) -> String {
+    let mount = quote(CONTAINER_CONFIG_DIR);
+    format!(
+        "config_dir=\"{config_dir}\"\n\
+         if [ -d \"$config_dir\" ] && [ ! -L \"$config_dir\" ]; then cp -Rn \"$config_dir\"/. {mount}/ && rm -rf \"$config_dir\"; fi\n\
+         mkdir -p \"$(dirname \"$config_dir\")\" && ln -sfn {mount} \"$config_dir\"\n"
+    )
+}
+
+/// Link `mounts` into the sandbox's own config folder `config` (on the host; mounted in the
+/// container). The links point at container paths, so they resolve only there. Never replaces a
+/// real file or folder, nor a link of the sandbox's own: those win.
+fn link_settings(config: &Path, mounts: &[Mount]) -> Result<()> {
+    std::fs::create_dir_all(config)?;
+    for mount in mounts {
+        let link = config.join(&mount.in_config_dir);
+        match mount.sharing {
+            Sharing::ReadOnly => {
+                place_link(&link, &Path::new(CONTAINER_READ_ONLY_SETTINGS_DIR).join(&mount.in_config_dir))?
+            }
+            Sharing::ReadWrite => {
+                if let Some(parent) = link.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                place_link(&link, &Path::new(CONTAINER_READ_WRITE_SETTINGS_DIR).join(&mount.in_config_dir))?
+            }
+            Sharing::ReadOnlyEntries => link_entries(&link, mount)?,
         }
     }
-    lines
+    Ok(())
+}
+
+/// Link each of `mount`'s host entries into `folder`, and drop the links to entries gone from the host.
+fn link_entries(folder: &Path, mount: &Mount) -> Result<()> {
+    match folder.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => {}
+        // A file of the sandbox's own.
+        Ok(metadata) if !metadata.is_symlink() => return Ok(()),
+        Ok(_) if !is_ours(&std::fs::read_link(folder)?) => return Ok(()),
+        _ => {
+            let _ = std::fs::remove_file(folder);
+            std::fs::create_dir_all(folder)?;
+        }
+    }
+    let mirrored = Path::new(CONTAINER_READ_ONLY_SETTINGS_DIR).join(&mount.in_config_dir);
+    let entries: Vec<OsString> = match std::fs::read_dir(&mount.host) {
+        Ok(entries) => entries.flatten().map(|entry| entry.file_name()).collect(),
+        Err(_) => Vec::new(),
+    };
+    for entry in &entries {
+        place_link(&folder.join(entry), &mirrored.join(entry))?;
+    }
+    for existing in std::fs::read_dir(folder)?.flatten() {
+        let gone = !entries.contains(&existing.file_name());
+        if gone && std::fs::read_link(existing.path()).is_ok_and(|target| target.starts_with(&mirrored)) {
+            std::fs::remove_file(existing.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Make `link` a link to `target`, unless the sandbox has its own there.
+fn place_link(link: &Path, target: &Path) -> Result<()> {
+    match std::fs::read_link(link) {
+        Ok(current) if current == target => return Ok(()),
+        Ok(current) if is_ours(&current) => std::fs::remove_file(link)?,
+        // A link of the sandbox's own.
+        Ok(_) => return Ok(()),
+        // A file or folder of the sandbox's own.
+        Err(_) if link.symlink_metadata().is_ok() => return Ok(()),
+        Err(_) => {}
+    }
+    symlink(target, link)?;
+    Ok(())
+}
+
+/// A link the daemon made: into a shared settings mount.
+fn is_ours(target: &Path) -> bool {
+    target.starts_with(CONTAINER_READ_ONLY_SETTINGS_DIR) || target.starts_with(CONTAINER_READ_WRITE_SETTINGS_DIR)
 }
 
 /// `BIN_DIR`, as the container sees it.
@@ -407,4 +494,51 @@ fn network_subnet_and_gateway(network: &str) -> Result<(Subnet, Ipv4Addr)> {
         .find(|candidate| candidate.id == network)
         .ok_or_else(|| anyhow!("network {network} not found"))?;
     Ok((network.status.ipv4_subnet.parse()?, network.status.ipv4_gateway))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_shared_settings_and_keeps_the_sandboxs_own() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let config = tempfile::tempdir()?;
+        let (home, config) = (home.path(), config.path());
+        std::fs::write(home.join("CLAUDE.md"), "mac")?;
+        for skill in ["a", "b"] {
+            std::fs::create_dir_all(home.join("skills").join(skill))?;
+        }
+        // The sandbox's own: a skill of its own, and one clashing with the Mac's `b`.
+        std::fs::create_dir_all(config.join("skills/own"))?;
+        std::fs::create_dir_all(config.join("skills/b"))?;
+        let mount = |name: &str, sharing| Mount {
+            host: home.join(name),
+            in_config_dir: PathBuf::from(name),
+            sharing,
+        };
+        let mounts = [
+            mount("CLAUDE.md", Sharing::ReadOnly),
+            mount("skills", Sharing::ReadOnlyEntries),
+            mount("projects/-app", Sharing::ReadWrite),
+        ];
+        link_settings(config, &mounts)?;
+
+        let target = |path: &str| std::fs::read_link(config.join(path)).ok();
+        assert_eq!(target("CLAUDE.md"), Some(PathBuf::from("/mnt/container-sandbox-settings/CLAUDE.md")));
+        assert_eq!(target("skills/a"), Some(PathBuf::from("/mnt/container-sandbox-settings/skills/a")));
+        assert_eq!(target("skills/b"), None, "the sandbox's own wins");
+        assert!(config.join("skills/own").is_dir(), "the sandbox's own is kept");
+        assert_eq!(
+            target("projects/-app"),
+            Some(PathBuf::from("/mnt/container-sandbox-read-write-settings/projects/-app"))
+        );
+
+        // Gone from the Mac: its link goes; the sandbox's own stays.
+        std::fs::remove_dir(home.join("skills/a"))?;
+        link_settings(config, &mounts)?;
+        assert!(config.join("skills/a").symlink_metadata().is_err());
+        assert!(config.join("skills/b").is_dir() && config.join("skills/own").is_dir());
+        Ok(())
+    }
 }

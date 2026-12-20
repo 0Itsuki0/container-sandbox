@@ -133,7 +133,7 @@ pub fn run() -> Result<()> {
     thread::spawn(|| {
         loop {
             thread::sleep(SETTINGS_SYNC);
-            setup::mirror_all_read_only_settings();
+            setup::sync_all_settings();
         }
     });
 

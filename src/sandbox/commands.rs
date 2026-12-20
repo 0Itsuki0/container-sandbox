@@ -172,6 +172,7 @@ fn remove(sandbox: &Sandbox) -> Result<()> {
     let _ = std::fs::remove_dir_all(paths::sandbox_dir(&sandbox.name)?);
     let _ = std::fs::remove_dir_all(paths::read_only_mirror_dir(&sandbox.name)?);
     let _ = std::fs::remove_dir_all(paths::mount_sources_dir(&sandbox.name)?);
+    let _ = std::fs::remove_dir_all(paths::sandbox_settings_dir(&sandbox.name)?);
     registry::remove(&sandbox.name)
 }
 

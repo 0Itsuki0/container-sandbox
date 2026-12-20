@@ -20,16 +20,27 @@ pub enum StartMode<'a> {
 }
 
 /// A host path shared with the agent's container, at `in_config_dir` under the agent's config dir
-/// there. Mounted at a fixed path of ours, then symlinked into place by `start.sh`: the config dir
-/// is resolved inside the container (`AgentProvider::config_dir_in_container`).
-/// Read-write: a folder, created on the host if missing (a mount source must exist). Not a file: a
-/// single-file mount breaks on a rename-save, and a missing path doesn't say which to create.
+/// there. That dir is the sandbox's own config folder, with the shared paths linked into it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Mount {
     pub(crate) host: PathBuf,
     /// Relative to the agent's config dir in the container.
     pub(crate) in_config_dir: PathBuf,
-    pub(crate) read_only: bool,
+    pub(crate) sharing: Sharing,
+}
+
+/// How a `Mount` is shared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Sharing {
+    /// Read-only, linked whole: a file, or a folder whose entries refer to each other.
+    ReadOnly,
+    /// A folder whose entries are each linked read-only; the sandbox can add its own beside them,
+    /// and its own win a name clash.
+    ReadOnlyEntries,
+    /// Read-write: the sandbox's writes reach the host. A folder, created on the host if missing (a
+    /// mount source must exist). Not a file: a single-file mount breaks on a rename-save, and a
+    /// missing path doesn't say which to create.
+    ReadWrite,
 }
 
 /// An agent is its own service's auth, plus how it starts in the container.
@@ -54,7 +65,7 @@ pub trait AgentProvider: ServiceAuth {
     fn config_home(&self) -> Result<PathBuf>;
 
     /// The settings under `config_home` to share with a sandbox whose workspace is `workspace`.
-    /// Read-write ones must be folders (see `Mount`).
+    /// Read-write ones must be folders (see `Sharing::ReadWrite`).
     fn setting_mounts(&self, config_home: &Path, workspace: &Path) -> Vec<Mount>;
 
     /// Whether session `session_id` of `workspace` exists under `config_home`, so it can be resumed.

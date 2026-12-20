@@ -43,6 +43,11 @@ pub(crate) fn registry_file() -> Result<PathBuf> {
     Ok(app_dir()?.join("sandboxes.json"))
 }
 
+/// Sandbox `name`'s own settings: `<agent>/`, its agent's config folder.
+pub(crate) fn sandbox_settings_dir(name: &str) -> Result<PathBuf> {
+    Ok(app_dir()?.join("sandbox-settings").join(name))
+}
+
 /// Locked while `sandboxes.json` is changed (by `registry`).
 pub(crate) fn registry_lock_file() -> Result<PathBuf> {
     Ok(app_dir()?.join("sandboxes.lock"))

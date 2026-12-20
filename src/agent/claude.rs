@@ -11,7 +11,7 @@ use http::{HeaderValue, Request, Response, Uri};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 
-use super::{AgentProvider, Mount, StartMode};
+use super::{AgentProvider, Mount, Sharing, StartMode};
 use crate::egress::{Body, BoxFuture, RealCredential, Secret, ServiceAuth, full_body};
 use crate::shell::quote;
 
@@ -24,8 +24,10 @@ const PLACEHOLDER_API_KEY: &str = "sk-ant-api03-proxy-managed";
 /// agents, commands, skills and output styles are instructions. Writable, a prompt-injected agent could run code on
 /// the Mac, or steer the host's Claude.
 /// Not `~/.claude.json`, `history.jsonl`, `ide/`, …: host state, secrets, macOS binaries.
-const READ_ONLY_SETTINGS: [&str; 8] =
-    ["CLAUDE.md", "rules", "settings.json", "agents", "commands", "skills", "output-styles", "plugins"];
+/// Linked whole: files, and `plugins`, whose entries refer to each other (`installed_plugins.json`).
+const READ_ONLY_SETTINGS: [&str; 3] = ["CLAUDE.md", "settings.json", "plugins"];
+/// Folders whose entries are each linked: the sandbox can add its own beside them.
+const READ_ONLY_ENTRY_SETTINGS: [&str; 5] = ["rules", "agents", "commands", "skills", "output-styles"];
 /// Shared read-write, from the host's `~/.claude`: under it, only the workspace's own folder
 /// (`project_dir_name`), its sessions.
 const PROJECTS_DIR: &str = "projects";
@@ -116,12 +118,15 @@ impl AgentProvider for Claude {
     /// - read-only mount: will be removed by Mirror (daemon): mirror::sync.
     /// - read/write: an empty folder will be created on the host by repoint_mount_sources (src/daemon/sandbox.rs:479)
     fn setting_mounts(&self, config_home: &Path, workspace: &Path) -> Vec<Mount> {
-        let mut mounts: Vec<Mount> = READ_ONLY_SETTINGS
+        let shared = READ_ONLY_SETTINGS
             .iter()
-            .map(|name| Mount {
+            .map(|name| (name, Sharing::ReadOnly))
+            .chain(READ_ONLY_ENTRY_SETTINGS.iter().map(|name| (name, Sharing::ReadOnlyEntries)));
+        let mut mounts: Vec<Mount> = shared
+            .map(|(name, sharing)| Mount {
                 host: config_home.join(name),
                 in_config_dir: PathBuf::from(name),
-                read_only: true,
+                sharing,
             })
             .collect();
         // Same folder name on both sides (the workspace has the same path):
@@ -130,7 +135,7 @@ impl AgentProvider for Claude {
         mounts.push(Mount {
             host: config_home.join(&project),
             in_config_dir: project,
-            read_only: false,
+            sharing: Sharing::ReadWrite,
         });
         mounts
     }
@@ -521,10 +526,12 @@ mod tests {
     fn setting_mounts_share_settings_read_only_and_the_project_read_write() -> Result<()> {
         let host = Path::new("/Users/me/.claude");
         let mounts = Claude::new(None).setting_mounts(host, Path::new("/Users/me/app"));
-        let read_only: Vec<_> = mounts.iter().filter(|m| m.read_only).map(|m| m.in_config_dir.clone()).collect();
-        assert_eq!(read_only.len(), 8);
-        assert!(read_only.contains(&PathBuf::from("settings.json")));
-        let project = mounts.iter().find(|m| !m.read_only).unwrap();
+        let sharing = |name: &str| mounts.iter().find(|m| m.in_config_dir == Path::new(name)).unwrap().sharing;
+        assert_eq!(sharing("settings.json"), Sharing::ReadOnly);
+        assert_eq!(sharing("plugins"), Sharing::ReadOnly);
+        assert_eq!(sharing("skills"), Sharing::ReadOnlyEntries);
+        assert_eq!(mounts.iter().filter(|m| m.sharing != Sharing::ReadWrite).count(), 8);
+        let project = mounts.iter().find(|m| m.sharing == Sharing::ReadWrite).unwrap();
         assert_eq!(project.host, host.join("projects/-Users-me-app"));
         assert_eq!(project.in_config_dir, Path::new("projects/-Users-me-app"));
         Ok(())
