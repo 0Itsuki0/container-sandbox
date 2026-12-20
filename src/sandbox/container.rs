@@ -1,6 +1,6 @@
 //! Apple's `container` CLI, as the daemon and the CLI use it: the only place that runs it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 
@@ -78,6 +78,25 @@ pub(super) fn container_states() -> Result<HashMap<String, ContainerState>> {
         .into_iter()
         .map(|container| (container.id, container.status.state))
         .collect())
+}
+
+/// The image references every container uses, ours or not.
+pub(super) fn images_in_use() -> Result<HashSet<String>> {
+    #[derive(Deserialize)]
+    struct Image {
+        reference: String,
+    }
+    #[derive(Deserialize)]
+    struct Configuration {
+        image: Image,
+    }
+    #[derive(Deserialize)]
+    struct Container {
+        configuration: Configuration,
+    }
+    let containers: Vec<Container> =
+        serde_json::from_str(&run_container(&["ls", "-a", "--format", "json"])?)?;
+    Ok(containers.into_iter().map(|container| container.configuration.image.reference).collect())
 }
 
 /// Run `container args…`, returning its stdout.

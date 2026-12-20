@@ -74,13 +74,13 @@ pub(crate) fn prepare(
     name: Option<String>,
     agent: &str,
     provider: &dyn AgentProvider,
-    detach: Option<&str>,
+    detach_task: Option<&str>,
     workspace: &Workspace,
     ca_pem: &str,
     services: &dyn HostServices,
 ) -> Result<Prepared> {
     let name = name.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let lock = lock::lock(&name)?;
+    let lock = lock::acquire(&name)?;
     let (mut sandbox, created) = match registry::find(&name)? {
         Some(sandbox) => {
             ensure!(sandbox.agent == agent, "sandbox {name} runs {}, not {agent}", sandbox.agent);
@@ -120,7 +120,7 @@ pub(crate) fn prepare(
         ensure_container(&mut sandbox, provider.image(), ca_pem, services)?;
     }
     let running = container_states()?.get(&sandbox.container_id) == Some(&ContainerState::Running);
-    if detach.is_some() {
+    if detach_task.is_some() {
         ensure!(!running, "sandbox {name} is running");
     }
     // A run resumes the sandbox's last session, attached or detached, whatever mode that ran
@@ -133,7 +133,7 @@ pub(crate) fn prepare(
         sandbox.session_id = provider.new_session_id();
         registry::add(sandbox.clone())?;
     }
-    let mode = match detach {
+    let mode = match detach_task {
         Some(prompt) => StartMode::Detached { prompt },
         None => StartMode::Interactive,
     };
@@ -167,9 +167,20 @@ pub(crate) fn refresh_ca_and_helpers(ca_pem: &str, services: &dyn HostServices) 
 pub(crate) fn sync_all_settings() {
     let Ok(sandboxes) = registry::list() else { return };
     for sandbox in sandboxes {
-        if let Err(error) = sync_settings(&sandbox) {
+        if let Err(error) = sync_settings_locked(&sandbox.name) {
             eprintln!("settings sync for {} failed: {error:#}", sandbox.name);
         }
+    }
+}
+
+/// `sync_settings` under sandbox `name`'s lock, if it still exists then: `rm` may have removed it
+/// since the list was read, and syncing would create its folders again.
+fn sync_settings_locked(name: &str) -> Result<()> {
+    let sandbox_lock = lock::acquire(name)?;
+    match registry::find(name)? {
+        Some(sandbox) => sync_settings(&sandbox),
+        // Taking the lock made its lock file again: removed, like `rm` does.
+        None => sandbox_lock.delete_file(),
     }
 }
 

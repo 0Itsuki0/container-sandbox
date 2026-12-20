@@ -50,16 +50,16 @@ pub(crate) enum Command {
         #[arg(value_parser = agent_names())]
         agent: String,
         /// Name of the sandbox to create or continue [default: a new UUID]
-        #[arg(long)]
+        #[arg(short, long)]
         name: Option<String>,
         /// Work on TASK in the background instead of attaching
-        #[arg(long, value_name = "TASK")]
+        #[arg(short, long, value_name = "TASK")]
         detach: Option<String>,
         /// With --detach: show a notification when the task ends
         #[arg(long)]
         notify: bool,
         /// Mount the workspace read-only (fixed when the sandbox is created)
-        #[arg(long)]
+        #[arg(short, long)]
         ro: bool,
     },
     /// Stop a sandbox without removing it
@@ -72,19 +72,31 @@ pub(crate) enum Command {
         /// The sandbox's name, as shown by ls
         name: String,
     },
-    /// Remove a sandbox
+    /// Remove sandboxes, or all of them, and the images only they used
     #[command(
-        long_about = "Remove a sandbox and its stored credentials.\n\n\
-            Kept: the workspace, and the agent's sessions on this Mac.",
-        after_help = "Example:\n  container-sandbox rm api"
+        long_about = "Remove sandboxes and their stored credentials, then delete the images their \
+            containers used that no container uses any more.\n\n\
+            Kept: the workspace, and the agent's sessions on this Mac.\n\n\
+            While a sandbox to remove is running, nothing is removed: that would lose its work in \
+            progress. --force stops and removes it.",
+        after_help = "Examples:\n  container-sandbox rm api\n  container-sandbox rm api web\n  container-sandbox rm --all\n  container-sandbox rm api --force"
     )]
     Rm {
-        /// The sandbox's name, as shown by ls
-        name: String,
+        /// The sandboxes' names, as shown by ls
+        #[arg(value_name = "NAME", required_unless_present = "all", conflicts_with = "all")]
+        names: Vec<String>,
+        /// Remove every sandbox
+        #[arg(short, long)]
+        all: bool,
+        /// Remove the sandboxes even if they are running
+        #[arg(short, long)]
+        force: bool,
     },
-    /// Remove all stopped sandboxes
-    #[command(long_about = "Remove all stopped sandboxes, as rm does for each.\n\n\
-        Running sandboxes are left alone. Kept: their workspaces, and the agent's sessions on this Mac.")]
+    /// Remove all stopped sandboxes, and the images only they used
+    #[command(long_about = "Remove all stopped sandboxes, as rm does for each, then delete the images \
+        their containers used that no container uses any more.\n\n\
+        Running sandboxes are left alone; so are images nothing of ours used. Kept: their workspaces, \
+        and the agent's sessions on this Mac.")]
     Prune,
     /// List sandboxes
     Ls,
@@ -107,8 +119,8 @@ pub(crate) enum DaemonCommand {
         While a sandbox is running, nothing is stopped: that would lose its work in progress. \
         --force stops it.")]
     Stop {
-        /// Stop running sandboxes too, losing their work in progress
-        #[arg(long)]
+        /// Stop the daemon even if sandboxes are running
+        #[arg(short, long)]
         force: bool,
     },
     /// Show the daemon's status

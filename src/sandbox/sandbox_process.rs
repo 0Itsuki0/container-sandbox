@@ -1,15 +1,17 @@
-//! The sandbox commands: `run`, `ls`, `stop`, `rm`, `prune`. `run` has the daemon prepare the
+//! Processing sandboxes: `run`, `ls`, `stop`, `rm`, `prune`, as the CLI runs them. `run` has the daemon prepare the
 //! sandbox (it owns the proxy and the sandboxes' routes), then starts the container itself; the
 //! others need no daemon and don't start it. If it runs, `stop`, `rm` and `prune` first tell it to
 //! forget the sandbox (its proxy route, its running entry, so a stop asked for doesn't notify).
 
+use std::collections::BTreeSet;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use super::container::{
-    ContainerState, container_image, container_states, network_name, run_container, start_attached,
+    ContainerState, container_image, container_states, images_in_use, network_name, run_container,
+    start_attached,
 };
 use super::lock;
 use super::registry::{self, Sandbox};
@@ -19,8 +21,14 @@ use crate::{agent, paths};
 
 /// Like running the agent on the host: the shell's `ANTHROPIC_API_KEY` is offered, Claude asks to use it.
 /// The current directory is the sandbox's workspace, mounted at the same path.
-pub fn run(agent: String, name: Option<String>, detach: Option<String>, notify: bool, read_only: bool) -> Result<()> {
-    if notify && detach.is_none() {
+pub fn run(
+    agent: String,
+    name: Option<String>,
+    detach_task: Option<String>,
+    notify_on_exit: bool,
+    read_only: bool,
+) -> Result<()> {
+    if notify_on_exit && detach_task.is_none() {
         eprintln!("warning: --notify only applies with --detach; ignored");
     }
     let api_key = std::env::var("ANTHROPIC_API_KEY").ok();
@@ -28,17 +36,17 @@ pub fn run(agent: String, name: Option<String>, detach: Option<String>, notify: 
     let provider = agent::get(&agent, None).with_context(|| format!("unsupported agent: {agent}"))?;
     // From this shell's environment, like `api_key`; compared with the sandbox's own.
     let mut config_home = provider.config_home()?;
-    if let Some(requested) = &name
-        && let Some(old) = registered_config_home(requested)?
+    if let Some(requested_name) = &name
+        && let Some(registered_home) = registered_config_home(requested_name)?
     {
-        config_home = choose_config_home(requested, &old, config_home)?;
+        config_home = choose_config_home(requested_name, &registered_home, config_home)?;
     }
     let mut request = DaemonRequest::PrepareRun {
         name,
         agent,
         api_key,
-        detach: detach.clone(),
-        notify_on_exit: notify && detach.is_some(),
+        detach_task: detach_task.clone(),
+        notify_on_exit: notify_on_exit && detach_task.is_some(),
         workspace,
         read_only,
         config_home,
@@ -48,7 +56,7 @@ pub fn run(agent: String, name: Option<String>, detach: Option<String>, notify: 
         bail!("unexpected response from the daemon");
     };
 
-    if detach.is_some() {
+    if detach_task.is_some() {
         let started = run_container(&["start", &container_id]).map(|_| ());
         daemon::close_session(session);
         started?;
@@ -70,15 +78,15 @@ pub fn run(agent: String, name: Option<String>, detach: Option<String>, notify: 
         stop(&name)?;
         // Prepared again now that it's stopped: the sandbox is attached from here on.
         daemon::close_session(session);
-        if let DaemonRequest::PrepareRun { name: requested, .. } = &mut request {
-            *requested = Some(name.clone());
+        if let DaemonRequest::PrepareRun { name: requested_name, .. } = &mut request {
+            *requested_name = Some(name.clone());
         }
         let response;
         (session, response) = daemon::open_session(daemon::connect_to_daemon()?, &request)?;
-        let DaemonResponse::RunPrepared { container_id: prepared, .. } = response else {
+        let DaemonResponse::RunPrepared { container_id: prepared_container_id, .. } = response else {
             bail!("unexpected response from the daemon");
         };
-        container_id = prepared;
+        container_id = prepared_container_id;
     }
     let status = start_attached(&container_id);
     // Before `process::exit`, which skips destructors.
@@ -117,19 +125,19 @@ pub fn ls() -> Result<()> {
 /// Stop sandbox `name`'s container, if it runs. Its state is kept; the next `run` resumes it.
 pub fn stop(name: &str) -> Result<()> {
     daemon::forget_sandbox(name)?;
-    stop_locked(name)
+    stop_container_of(name)
 }
 
 /// Stop sandbox `name`'s container under its lock, telling no daemon: the daemon's `daemon stop`
 /// uses it on itself.
-pub(crate) fn stop_locked(name: &str) -> Result<()> {
-    let _lock = lock::lock(name)?;
+pub(crate) fn stop_container_of(name: &str) -> Result<()> {
+    let _sandbox_lock = lock::acquire(name)?;
     let sandbox = registry::find(name)?.ok_or_else(|| anyhow!("no sandbox {name}"))?;
-    stop_container(&sandbox)
+    stop_if_running(&sandbox)
 }
 
 /// The sandboxes whose container runs.
-pub(crate) fn running() -> Result<Vec<Sandbox>> {
+pub(crate) fn running_sandboxes() -> Result<Vec<Sandbox>> {
     let states = container_states()?;
     Ok(registry::list()?
         .into_iter()
@@ -137,30 +145,87 @@ pub(crate) fn running() -> Result<Vec<Sandbox>> {
         .collect())
 }
 
-/// Remove sandbox `name`: its container, network, credentials, files, registry entry.
-pub fn rm(name: &str) -> Result<()> {
-    let lock = lock::lock(name)?;
-    let sandbox = registry::find(name)?.ok_or_else(|| anyhow!("no sandbox {name}"))?;
-    remove(&sandbox)?;
-    lock.delete_file()
-}
-
-/// `rm` every sandbox that isn't running, with or without a container.
-pub fn prune() -> Result<()> {
-    for sandbox in registry::list()? {
-        let lock = lock::lock(&sandbox.name)?;
-        if container_states()?.get(&sandbox.container_id) != Some(&ContainerState::Running) {
-            remove(&sandbox)?;
-            lock.delete_file()?;
+/// Remove sandboxes `names`: their containers, networks, credentials, files, registry entries; then
+/// the images their containers used that no container uses any more (ours or not). Other unused
+/// images are left alone.
+/// All or nothing: refused, removing nothing, if one doesn't exist, or one is running unless
+/// `force` (that would lose its work in progress).
+pub fn rm(names: &[String], force: bool) -> Result<()> {
+    let mut names = names.to_vec();
+    // Taken in one order by everyone: two `rm`s of overlapping sandboxes don't deadlock.
+    names.sort();
+    names.dedup();
+    // All held first: none starts between the check and its removal.
+    let sandbox_locks = names.iter().map(|name| lock::acquire(name)).collect::<Result<Vec<_>>>()?;
+    let mut sandboxes = Vec::new();
+    let mut missing = Vec::new();
+    for (name, sandbox_lock) in names.iter().zip(&sandbox_locks) {
+        match registry::find(name)? {
+            Some(sandbox) => sandboxes.push(sandbox),
+            None => {
+                // Taking the lock made its lock file: removed again.
+                sandbox_lock.delete_file()?;
+                missing.push(name.as_str());
+            }
         }
+    }
+    ensure!(missing.is_empty(), "no sandbox {}. Nothing removed", missing.join(", "));
+    if !force {
+        ensure_none_running(&sandboxes)?;
+    }
+    let mut images = BTreeSet::new();
+    for sandbox in &sandboxes {
+        images.extend(container_image(&sandbox.container_id)?);
+    }
+    for (sandbox, sandbox_lock) in sandboxes.iter().zip(sandbox_locks) {
+        remove_sandbox(sandbox)?;
+        sandbox_lock.delete_file()?;
+    }
+    let in_use = images_in_use()?;
+    for image in images.iter().filter(|image| !in_use.contains(*image)) {
+        run_container(&["image", "rm", image])?;
+        println!("deleted image {image}");
     }
     Ok(())
 }
 
+/// Every sandbox's name, for `rm --all`.
+pub fn all_sandbox_names() -> Result<Vec<String>> {
+    Ok(registry::list()?.into_iter().map(|sandbox| sandbox.name).collect())
+}
+
+/// Fail if any of `sandboxes` is running, naming them.
+fn ensure_none_running(sandboxes: &[Sandbox]) -> Result<()> {
+    let states = container_states()?;
+    let running: Vec<&str> = sandboxes
+        .iter()
+        .filter(|sandbox| states.get(&sandbox.container_id) == Some(&ContainerState::Running))
+        .map(|sandbox| sandbox.name.as_str())
+        .collect();
+    ensure!(
+        running.is_empty(),
+        "running: {}. Nothing removed; --force stops and removes running sandboxes, losing their work in progress",
+        running.join(", ")
+    );
+    Ok(())
+}
+
+/// `rm` every sandbox that isn't running, with or without a container (and so the images only
+/// they used). A sandbox started meanwhile fails it, removing nothing, like `rm`.
+pub fn prune() -> Result<()> {
+    let states = container_states()?;
+    let stopped: Vec<String> = registry::list()?
+        .into_iter()
+        .filter(|sandbox| states.get(&sandbox.container_id) != Some(&ContainerState::Running))
+        .map(|sandbox| sandbox.name)
+        .collect();
+    rm(&stopped, false)
+}
+
 /// Under `sandbox`'s lock.
-fn remove(sandbox: &Sandbox) -> Result<()> {
+fn remove_sandbox(sandbox: &Sandbox) -> Result<()> {
     daemon::forget_sandbox(&sandbox.name)?;
-    stop_container(sandbox)?;
+    stop_if_running(sandbox)?;
     if container_image(&sandbox.container_id)?.is_some() {
         run_container(&["rm", &sandbox.container_id])?;
     }
@@ -176,7 +241,7 @@ fn remove(sandbox: &Sandbox) -> Result<()> {
     registry::remove(&sandbox.name)
 }
 
-fn stop_container(sandbox: &Sandbox) -> Result<()> {
+fn stop_if_running(sandbox: &Sandbox) -> Result<()> {
     if container_states()?.get(&sandbox.container_id) == Some(&ContainerState::Running) {
         run_container(&["stop", &sandbox.container_id])?;
     }
@@ -190,34 +255,34 @@ fn registered_config_home(name: &str) -> Result<Option<PathBuf>> {
         .filter(|config_home| !config_home.as_os_str().is_empty()))
 }
 
-/// The config home for this run of sandbox `name`: its own (`old`) vs this shell's (`new`).
-fn choose_config_home(name: &str, old: &Path, new: PathBuf) -> Result<PathBuf> {
-    let (old_display, new_display) = (old.display(), new.display());
-    match (old == new, old.exists(), new.exists()) {
-        (true, true, _) => Ok(new),
-        (true, false, _) => bail!("{name}'s config home {old_display} no longer exists"),
+/// The config home for this run of sandbox `name`: its recorded one (`registered_home`) vs this shell's (`shell_home`).
+fn choose_config_home(name: &str, registered_home: &Path, shell_home: PathBuf) -> Result<PathBuf> {
+    let (registered_display, shell_display) = (registered_home.display(), shell_home.display());
+    match (registered_home == shell_home, registered_home.exists(), shell_home.exists()) {
+        (true, true, _) => Ok(shell_home),
+        (true, false, _) => bail!("{name}'s config home {registered_display} no longer exists"),
         (false, false, true) => {
             eprintln!(
-                "warning: {name}'s config home {old_display} no longer exists; using {new_display}: its earlier sessions can't be resumed"
+                "warning: {name}'s config home {registered_display} no longer exists; using {shell_display}: its earlier sessions can't be resumed"
             );
-            Ok(new)
+            Ok(shell_home)
         }
         (false, true, false) => {
-            eprintln!("warning: {new_display} doesn't exist; {name} keeps {old_display}");
-            Ok(old.to_path_buf())
+            eprintln!("warning: {shell_display} doesn't exist; {name} keeps {registered_display}");
+            Ok(registered_home.to_path_buf())
         }
-        (false, false, false) => bail!("neither {old_display} nor {new_display} exists"),
+        (false, false, false) => bail!("neither {registered_display} nor {shell_display} exists"),
         (false, true, true) => {
             ensure!(
                 std::io::stdin().is_terminal(),
-                "{name} uses {old_display}, this shell {new_display}: run it in a terminal to choose"
+                "{name} uses {registered_display}, this shell {shell_display}: run it in a terminal to choose"
             );
             eprint!(
-                "{name} uses {old_display}; this shell uses {new_display}.\nSwitch to {new_display}? The sandbox won't see its sessions under {old_display}. [y/N] "
+                "{name} uses {registered_display}; this shell uses {shell_display}.\nSwitch to {shell_display}? The sandbox won't see its sessions under {registered_display}. [y/N] "
             );
             let mut answer = String::new();
             std::io::stdin().read_line(&mut answer)?;
-            Ok(if answer.trim().eq_ignore_ascii_case("y") { new } else { old.to_path_buf() })
+            Ok(if answer.trim().eq_ignore_ascii_case("y") { shell_home } else { registered_home.to_path_buf() })
         }
     }
 }

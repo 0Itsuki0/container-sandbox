@@ -19,7 +19,7 @@ use super::{DaemonRequest, DaemonResponse, launchd};
 use crate::agent;
 use crate::egress::{Egress, PROXY_PORT};
 use crate::paths;
-use crate::sandbox::commands;
+use crate::sandbox::sandbox_process;
 use crate::sandbox::setup::{self, Workspace};
 
 /// How long the daemon stays with no connection and no running sandbox before exiting:
@@ -127,7 +127,7 @@ pub fn run() -> Result<()> {
     setup::refresh_ca_and_helpers(egress.ca_cert_pem(), &HostListeners)?;
     // Once, at start: sandboxes already running (this daemon replaced one) keep it up.
     let running: Arc<RunningSandboxes> = Arc::new(Mutex::new(
-        commands::running_sandboxes()?.into_iter().map(|sandbox| (sandbox.name, false)).collect(),
+        sandbox_process::running_sandboxes()?.into_iter().map(|sandbox| (sandbox.name, false)).collect(),
     ));
     host_listeners::start(&egress, &running);
     thread::spawn(|| {
@@ -238,7 +238,7 @@ fn handle_request(
             }
         }
         DaemonRequest::StopAll { force } => {
-            let sandboxes = commands::running_sandboxes()?;
+            let sandboxes = sandbox_process::running_sandboxes()?;
             if !force && !sandboxes.is_empty() {
                 let names: Vec<&str> = sandboxes.iter().map(|sandbox| sandbox.name.as_str()).collect();
                 bail!(
@@ -248,7 +248,7 @@ fn handle_request(
             }
             for sandbox in sandboxes {
                 forget(egress, running, &sandbox.name);
-                commands::stop_container_of(&sandbox.name)?;
+                sandbox_process::stop_container_of(&sandbox.name)?;
             }
             DaemonResponse::Done
         }

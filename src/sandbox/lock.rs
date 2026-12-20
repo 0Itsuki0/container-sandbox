@@ -18,7 +18,7 @@ pub(super) struct SandboxLock {
 }
 
 /// Wait for, then take, sandbox `name`'s lock.
-pub(super) fn lock(name: &str) -> Result<SandboxLock> {
+pub(super) fn acquire(name: &str) -> Result<SandboxLock> {
     lock_at(paths::sandbox_lock_file(name)?)
 }
 

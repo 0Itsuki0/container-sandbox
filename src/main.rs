@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::Parser;
 use command::{Command, DaemonCommand};
 use container_sandbox::daemon;
-use container_sandbox::sandbox::commands;
+use container_sandbox::sandbox::sandbox_process;
 
 mod command;
 
@@ -18,12 +18,15 @@ fn main() -> Result<()> {
             DaemonCommand::Run => daemon::run()?,
         },
         Command::Run { agent, name, detach, notify, ro } => {
-            commands::run(agent, name, detach, notify, ro)?
+            sandbox_process::run(agent, name, detach, notify, ro)?
         }
-        Command::Stop { name } => commands::stop(&name)?,
-        Command::Rm { name } => commands::rm(&name)?,
-        Command::Prune => commands::prune()?,
-        Command::Ls => commands::ls()?,
+        Command::Stop { name } => sandbox_process::stop(&name)?,
+        Command::Rm { names, all, force } => {
+            let names = if all { sandbox_process::all_sandbox_names()? } else { names };
+            sandbox_process::rm(&names, force)?
+        }
+        Command::Prune => sandbox_process::prune()?,
+        Command::Ls => sandbox_process::ls()?,
     }
     // ensure!(
     //     cli.from.agent != cli.to.agent,
