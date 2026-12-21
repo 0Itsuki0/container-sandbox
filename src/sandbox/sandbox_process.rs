@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use super::container::{
     ContainerState, container_image, container_states, image_exists, images_in_use, network_name,
-    run_container, start_attached,
+    run_container, run_container_showing_messages, start_attached,
 };
 use super::lock;
 use super::registry::{self, Sandbox};
@@ -177,9 +177,10 @@ fn warn_creation_settings_ignored(
 
 /// The sandbox's configuration, before its container starts.
 fn print_configuration(sandbox: &Sandbox) {
-    let access = if sandbox.read_only { "ro" } else { "rw" };
+    let access = if sandbox.read_only { "read-only" } else { "read/write" };
     println!("sandbox {}", sandbox.name);
-    println!("  workspace {} ({access})", sandbox.workspace.display());
+    println!("  workspace {}", sandbox.workspace.display());
+    println!("  access    {}", access);
     println!("  ports     {}", or_none(ports_text(&sandbox.ports)));
     println!("  volumes   {}", or_none(volumes_text(&sandbox.volumes)));
     println!("  network   {}", sandbox.network);
@@ -230,12 +231,17 @@ pub fn ls() -> Result<()> {
 /// Stop sandbox `name`'s container, if it runs. Its state is kept; the next `run` resumes it.
 pub fn stop(name: &str) -> Result<()> {
     daemon::forget_sandbox(name)?;
-    stop_container_of(name)
+    if stop_container_of(name)? {
+        println!("sandbox {name} stopped");
+    } else {
+        println!("sandbox {name} isn't running");
+    }
+    Ok(())
 }
 
 /// Stop sandbox `name`'s container under its lock, telling no daemon: the daemon's `daemon stop`
-/// uses it on itself.
-pub(crate) fn stop_container_of(name: &str) -> Result<()> {
+/// uses it on itself. Whether it was running.
+pub(crate) fn stop_container_of(name: &str) -> Result<bool> {
     let _sandbox_lock = lock::acquire(name)?;
     let sandbox = registry::find(name)?.ok_or_else(|| anyhow!("no sandbox {name}"))?;
     stop_if_running(&sandbox)
@@ -280,6 +286,7 @@ pub fn rm(names: &[String], force: bool) -> Result<()> {
     for (sandbox, sandbox_lock) in sandboxes.iter().zip(sandbox_locks) {
         remove_sandbox(sandbox)?;
         sandbox_lock.delete_file()?;
+        println!("sandbox {} removed", sandbox.name);
     }
     Ok(())
 }
@@ -319,11 +326,16 @@ pub fn prune() -> Result<()> {
     // Checked first: `container image rm` deletes an image a container still uses (tested).
     let in_use = images_in_use()?;
     let agent_images: BTreeSet<&str> = agent::ALL.iter().map(|(_, new)| new(None).image()).collect();
+    let mut images_deleted = 0;
     for image in agent_images {
         if !in_use.contains(image) && image_exists(image) {
-            run_container(&["image", "rm", image])?;
-            println!("deleted image {image}");
+            run_container_showing_messages(&["image", "rm", image])?;
+            images_deleted += 1;
+            println!("image {image} deleted");
         }
+    }
+    if stopped.is_empty() && images_deleted == 0 {
+        println!("nothing to prune");
     }
     Ok(())
 }
@@ -347,11 +359,13 @@ fn remove_sandbox(sandbox: &Sandbox) -> Result<()> {
     registry::remove(&sandbox.name)
 }
 
-fn stop_if_running(sandbox: &Sandbox) -> Result<()> {
-    if container_states()?.get(&sandbox.container_id) == Some(&ContainerState::Running) {
+/// Whether it was running.
+fn stop_if_running(sandbox: &Sandbox) -> Result<bool> {
+    let running = container_states()?.get(&sandbox.container_id) == Some(&ContainerState::Running);
+    if running {
         run_container(&["stop", &sandbox.container_id])?;
     }
-    Ok(())
+    Ok(running)
 }
 
 /// The config home for this run of sandbox `name`: its recorded one (`registered_home`) vs this shell's (`shell_home`).

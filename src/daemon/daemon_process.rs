@@ -80,8 +80,14 @@ pub fn connect_to_daemon() -> Result<UnixStream> {
 
 /// Start the daemon now, setting its job up first if needed.
 pub fn start_daemon() -> Result<()> {
+    if let Some(pid) = launchd::pid()? {
+        println!("daemon already running (pid {pid})");
+        return Ok(());
+    }
     launchd::register_job()?;
-    launchd::kickstart()
+    launchd::kickstart()?;
+    println!("daemon started");
+    Ok(())
 }
 
 /// Stop the running daemon, and its running sandboxes first: they can't work without it
@@ -90,11 +96,20 @@ pub fn start_daemon() -> Result<()> {
 /// A running sandbox refuses it (nothing stopped) unless `force`: it would lose its work in progress.
 pub fn stop_daemon(force: bool) -> Result<()> {
     if launchd::pid()?.is_none() {
+        println!("daemon isn't running");
         return Ok(());
     }
-    let (session, _) = open_session(connect_to_daemon()?, &DaemonRequest::StopAll { force })?;
+    let (session, response) = open_session(connect_to_daemon()?, &DaemonRequest::StopAll { force })?;
     close_session(session);
-    launchd::kill()
+    let DaemonResponse::AllStopped { names } = response else {
+        bail!("unexpected response from the daemon");
+    };
+    for name in names {
+        println!("sandbox {name} stopped");
+    }
+    launchd::kill()?;
+    println!("daemon stopped");
+    Ok(())
 }
 
 /// Tell the daemon, if it runs, to forget sandbox `name` (`DaemonRequest::Forget`); it isn't started
@@ -285,11 +300,14 @@ fn handle_request(
                     names.join(", ")
                 );
             }
+            let mut names = Vec::new();
             for sandbox in sandboxes {
                 forget(egress, running, &sandbox.name);
-                sandbox_process::stop_container_of(&sandbox.name)?;
+                if sandbox_process::stop_container_of(&sandbox.name)? {
+                    names.push(sandbox.name);
+                }
             }
-            DaemonResponse::Done
+            DaemonResponse::AllStopped { names }
         }
         DaemonRequest::Update { name, read_only, volumes, ports, network } => {
             let changes = SettingsUpdate { read_only, volumes, ports, network };

@@ -5,7 +5,7 @@ use std::fmt;
 use std::net::Ipv4Addr;
 use std::process::{Child, Command, ExitStatus, Stdio};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 /// The CLI's program name.
@@ -146,6 +146,19 @@ pub(super) fn run_container(args: &[&str]) -> Result<String> {
         );
     }
     Ok(String::from_utf8(output.stdout)?)
+}
+
+/// Run `container args…`, its messages (stderr) shown to the user as it prints them: e.g.
+/// `image rm`'s `Reclaimed 753.7 MB in disk space`. Its stdout isn't shown.
+pub(super) fn run_container_showing_messages(args: &[&str]) -> Result<()> {
+    let status = Command::new(CONTAINER_CLI)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
+        .context("failed to run `container`")?;
+    ensure!(status.success(), "`container {}` failed", args.join(" "));
+    Ok(())
 }
 
 /// Start container `id` attached to this terminal (`start -a -i`), until it stops.

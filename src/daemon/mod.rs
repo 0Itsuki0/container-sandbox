@@ -72,6 +72,8 @@ pub enum DaemonResponse {
     RunPrepared { name: String, container_id: String, running: bool },
     /// `container_rebuilt`: its container was rebuilt (what was installed in it is gone).
     Updated { container_rebuilt: bool },
+    /// The sandboxes `StopAll` stopped.
+    AllStopped { names: Vec<String> },
     Done,
     Error(String),
 }
