@@ -97,7 +97,7 @@
   <text class="title" x="54" y="552">Application Support/container-sandbox</text>
   <text class="text" x="54" y="574">sandboxes/&lt;name&gt;: start.sh, agent.sh, bin/, ca.pem</text>
   <text class="text" x="54" y="594">sandbox-settings/&lt;name&gt;/&lt;agent&gt;: its own config</text>
-  <text class="text" x="54" y="614">read-only-mirror/&lt;name&gt;: your settings, copied</text>
+  <text class="text" x="54" y="614">read-only-mirror/&lt;name&gt;: the user's settings, copied</text>
   <text class="text" x="54" y="634">mount-sources/&lt;name&gt;: mount source symlinks</text>
 
   <rect class="box store" x="390" y="528" width="170" height="70" rx="8"/>
