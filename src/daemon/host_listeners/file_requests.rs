@@ -1,8 +1,8 @@
 //! Files from the Mac named in a sandbox prompt: a path dropped into the terminal only types the path,
 //! which doesn't exist in the container. The agent's prompt hook (`HOOK`) sends the prompt here. The
-//! absolute paths in it that exist on the Mac, outside the workspace, are asked for in a dialog,
-//! every time: if allowed, they go back as a tar archive, unpacked at the same paths in the
-//! container, replacing an earlier copy with the Mac's version of now. A folder goes whole.
+//! absolute paths in it that exist on the Mac, outside the workspace, are listed in a dialog, every
+//! time: the ones chosen go back as a tar archive, unpacked at the same paths in the container,
+//! replacing an earlier copy with the Mac's version of now. A folder goes whole.
 //!
 //! Anything in the container can call this, not only the hook: an unexpected dialog is the defence.
 
@@ -16,7 +16,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
 use super::http::{read_request, respond};
-use super::{ask_allow_or_deny, write_executable};
+use super::{DIALOG_TIMEOUT_SECONDS, quote_for_applescript, run_applescript_dialog, write_executable};
 use crate::egress::Egress;
 use crate::sandbox::registry;
 
@@ -89,7 +89,8 @@ fn handle_file_request(stream: &mut TcpStream, sandbox_name: &str) -> Result<()>
             !mounted_at_same_path.iter().any(|mounted| real.starts_with(mounted))
         })
         .collect();
-    if paths.is_empty() || !ask_user_permission(sandbox_name, &paths)? {
+    let paths = if paths.is_empty() { paths } else { ask_user_which_paths(sandbox_name, &paths)? };
+    if paths.is_empty() {
         respond(stream, "200 OK", "application/x-tar", b"");
         return Ok(());
     }
@@ -144,14 +145,29 @@ fn absolute_paths_in(prompt: &str) -> Vec<String> {
     found
 }
 
-/// Ask on the Mac.
-fn ask_user_permission(sandbox_name: &str, paths: &[PathBuf]) -> Result<bool> {
-    let list: Vec<String> = paths.iter().map(|path| path.display().to_string()).collect();
-    let message = format!(
-        "Sandbox {sandbox_name} asks for these files from this Mac:\n\n{}\n\nCopy them into the sandbox?",
-        list.join("\n")
+/// Ask on the Mac which of `paths` to copy, none chosen at first. Denied, unanswered within
+/// `DIALOG_TIMEOUT_SECONDS` or failed: none.
+fn ask_user_which_paths(sandbox_name: &str, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let items: Vec<String> = paths.iter().map(|path| quote_for_applescript(&path.display().to_string())).collect();
+    let prompt = format!("Sandbox {sandbox_name} asks for these files from this Mac. Choose the ones to copy into it:");
+    // One chosen path per line: a path can contain the `, ` AppleScript joins a list with.
+    let script = format!(
+        "set chosen to choose from list {{{}}} with title \"container-sandbox\" with prompt {} \
+         default items {{}} OK button name \"Allow\" cancel button name \"Deny\" with multiple selections allowed\n\
+         if chosen is false then return \"\"\n\
+         set AppleScript's text item delimiters to linefeed\n\
+         return chosen as text",
+        items.join(", "),
+        quote_for_applescript(&prompt)
     );
-    Ok(ask_allow_or_deny(&message)?)
+    let Some(output) = run_applescript_dialog(&script)? else {
+        eprintln!("file requests from {sandbox_name}: unanswered for {DIALOG_TIMEOUT_SECONDS}s, none copied");
+        return Ok(Vec::new());
+    };
+    let chosen = String::from_utf8_lossy(&output.stdout);
+    let chosen: BTreeSet<&str> = chosen.lines().collect();
+    // Only what was offered: the dialog's answer is matched back, never taken as a path.
+    Ok(paths.iter().filter(|path| chosen.contains(path.display().to_string().as_str())).cloned().collect())
 }
 
 /// Bytes under `path`, symlinks not followed.

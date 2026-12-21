@@ -160,18 +160,18 @@ fn warn_creation_settings_ignored(
 ) {
     let name = &existing.name;
     if read_only && !existing.read_only {
-        eprintln!("warning: {name} was created read-write; ignoring --ro (rm it to change)");
+        eprintln!("warning: {name} was created read-write; ignoring --ro (update it to change)");
     }
     if !ports.is_empty() && ports != existing.ports {
-        eprintln!("warning: {name} was created with ports [{}]; ignoring -p (rm it to change)", ports_text(&existing.ports));
+        eprintln!("warning: {name} was created with ports [{}]; ignoring -p (update it to change)", ports_text(&existing.ports));
     }
     if !volumes.is_empty() && volumes != existing.volumes {
-        eprintln!("warning: {name} was created with volumes [{}]; ignoring -v (rm it to change)", volumes_text(&existing.volumes));
+        eprintln!("warning: {name} was created with volumes [{}]; ignoring -v (update it to change)", volumes_text(&existing.volumes));
     }
     if let Some(network) = network
         && *network != existing.network
     {
-        eprintln!("warning: {name} was created with network {}; ignoring --network (rm it to change)", existing.network);
+        eprintln!("warning: {name} was created with network {}; ignoring --network (update it to change)", existing.network);
     }
 }
 

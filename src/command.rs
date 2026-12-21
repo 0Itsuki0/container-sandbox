@@ -32,8 +32,9 @@ pub(crate) enum Command {
         long_about = "Run an agent in a sandbox for the current directory, creating it if needed.\n\n\
             Without --name, every run creates a new sandbox. To continue one, pass its name or UUID (see ls).\n\n\
             The current directory becomes the sandbox's workspace, mounted at the same path. \
-            The workspace and --ro are fixed when the sandbox is created; \
-            running an existing sandbox from another directory or with another --ro is refused.\n\n\
+            The workspace is fixed when the sandbox is created: running an existing sandbox from another \
+            directory is refused. --ro, -p, -v and --network count only then: given again with other values, \
+            they're ignored with a warning (update changes them).\n\n\
             Attached (the default), an existing sandbox resumes its last session. \
             If it's still working on a detached task, you're asked before that task is stopped.\n\n\
             With --detach, the agent works on TASK in the background and the sandbox stops when it's done; \

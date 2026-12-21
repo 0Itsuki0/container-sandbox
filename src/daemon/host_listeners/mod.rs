@@ -24,6 +24,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
@@ -105,7 +106,29 @@ fn ask_allow_or_deny(message: &str) -> io::Result<bool> {
 
 /// Run AppleScript `script` (`osascript -e`), its output captured.
 fn run_applescript(script: &str) -> io::Result<Output> {
-    Command::new("/usr/bin/osascript").args(["-e", script]).stdin(Stdio::null()).output()
+    applescript_command(script).output()
+}
+
+/// Like `run_applescript`, for a dialog that can't close itself: killed after
+/// `DIALOG_TIMEOUT_SECONDS`, `None` then.
+fn run_applescript_dialog(script: &str) -> io::Result<Option<Output>> {
+    let mut child = applescript_command(script).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(DIALOG_TIMEOUT_SECONDS.into());
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    child.wait_with_output().map(Some)
+}
+
+fn applescript_command(script: &str) -> Command {
+    let mut command = Command::new("/usr/bin/osascript");
+    command.args(["-e", script]).stdin(Stdio::null());
+    command
 }
 
 /// `text` as an AppleScript string literal.
