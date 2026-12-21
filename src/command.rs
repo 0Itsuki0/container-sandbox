@@ -65,23 +65,24 @@ pub(crate) enum Command {
         #[arg(long)]
         notify: bool,
         /// Publish a port: [HOST_IP:]HOST_PORT:CONTAINER_PORT (host IP: 0.0.0.0). When the sandbox is
-        /// created
+        /// created [default: none, no port is published]
         #[arg(short, long, value_name = "PORTS")]
         publish: Vec<PortMapping>,
         /// Mount a host path or a named volume: HOST[:TARGET][:ro] (target: the same path) or
         /// NAME:TARGET[:ro]. When the sandbox is created. A mounted file stops following edits saved
-        /// by renaming
+        /// by renaming [default: none, nothing outside the workspace is mounted]
         #[arg(short, long, value_name = "VOLUME")]
         volume: Vec<Volume>,
         /// The hosts it may reach: ACTION:all or ACTION:HOSTS:else-ACTION, ACTION being allow, deny or
         /// ask (a dialog on this Mac per connection); a host matches exactly, *.HOST its subdomains.
-        /// The agent's own hosts are always allowed [default: allow:all]. When the sandbox is created
+        /// The agent's own hosts are always allowed. When the sandbox is created [default: allow:all,
+        /// every host]
         #[arg(short, long, value_name = "POLICY")]
         network: Option<NetworkPolicy>,
         /// Remove the sandbox when its agent exits (not when it's stopped)
         #[arg(long)]
         rm: bool,
-        /// Mount the workspace read-only. When the sandbox is created
+        /// Mount the workspace read-only. When the sandbox is created [default: read-write]
         #[arg(short, long)]
         ro: bool,
     },
@@ -142,16 +143,19 @@ pub(crate) enum Command {
     Update {
         /// The sandbox's name, as shown by ls
         name: String,
-        /// How the workspace is mounted
+        /// How the workspace is mounted [default: unchanged]
         #[arg(short, long, group = "change")]
         access: Option<Access>,
         /// The volumes, replacing its own: HOST[:TARGET][:ro] or NAME:TARGET[:ro]; none for no volumes
+        /// [default: unchanged]
         #[arg(short, long, value_name = "VOLUME", group = "change")]
         volume: Vec<ValueOrNone<Volume>>,
         /// The ports, replacing its own: [HOST_IP:]HOST_PORT:CONTAINER_PORT; none for no ports
+        /// [default: unchanged]
         #[arg(short, long, value_name = "PORTS", group = "change")]
         publish: Vec<ValueOrNone<PortMapping>>,
-        /// The network policy, replacing its own: ACTION:all or ACTION:HOSTS:else-ACTION
+        /// The network policy, replacing its own: ACTION:all or ACTION:HOSTS:else-ACTION [default:
+        /// unchanged]
         #[arg(short, long, value_name = "POLICY", group = "change")]
         network: Option<NetworkPolicy>,
         /// Update the sandbox even if it is running
