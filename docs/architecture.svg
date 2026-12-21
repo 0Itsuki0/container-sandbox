@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1140" height="820" viewBox="0 0 1140 820" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="1140" height="870" viewBox="0 0 1140 870" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif">
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="#444"/>
@@ -32,7 +32,7 @@
   <text class="small" x="316" y="56">reached only through the egress proxy</text>
 
   <!-- Regions -->
-  <rect class="region" x="16" y="88" width="724" height="720" rx="14"/>
+  <rect class="region" x="16" y="88" width="724" height="770" rx="14"/>
   <text class="region-label" x="32" y="112">This Mac</text>
   <rect class="region" x="760" y="88" width="364" height="566" rx="14"/>
   <text class="region-label" x="776" y="104">Sandbox</text>
@@ -50,8 +50,8 @@
   <!-- Registry -->
   <rect class="box store" x="40" y="280" width="190" height="110" rx="8"/>
   <text class="title" x="54" y="304">Registry</text>
-  <text class="text" x="54" y="324">sandboxes.json</text>
-  <text class="text" x="54" y="342">locks/: one per sandbox</text>
+  <text class="text" x="54" y="324">registry/&lt;name&gt;.json</text>
+  <text class="text" x="54" y="342">locks/&lt;name&gt;.lock</text>
   <text class="small" x="54" y="364">read and written by</text>
   <text class="small" x="54" y="380">the CLI and the daemon</text>
 
@@ -62,58 +62,66 @@
   <text class="text" x="54" y="482">starts the daemon on demand</text>
 
   <!-- Daemon -->
-  <rect class="box daemon" x="300" y="128" width="410" height="372" rx="10"/>
+  <rect class="box daemon" x="300" y="128" width="410" height="422" rx="10"/>
   <text class="title" x="316" y="150">Daemon</text>
   <text class="small" x="376" y="150">(daemon_process)</text>
 
-  <rect class="box inner" x="316" y="162" width="378" height="80" rx="8"/>
+  <rect class="box inner" x="316" y="162" width="378" height="130" rx="8"/>
   <text class="title" x="330" y="184">Egress proxy :3128</text>
-  <text class="text" x="330" y="204">a route per sandbox network</text>
-  <text class="text" x="330" y="222">swaps placeholder ↔ real credential</text>
-  <text class="small" x="330" y="237">intercepts Anthropic hosts (own CA), tunnels the rest</text>
+  <text class="small" x="472" y="184">(a route per sandbox network)</text>
+  <rect class="box inner" x="330" y="196" width="170" height="84" rx="6"/>
+  <text class="text" x="342" y="218">Credential isolation</text>
+  <text class="small" x="342" y="236">placeholder ↔ real credential</text>
+  <text class="small" x="342" y="252">Anthropic hosts, own CA</text>
+  <text class="small" x="342" y="268">the sandbox never holds one</text>
+  <rect class="box inner" x="510" y="196" width="170" height="84" rx="6"/>
+  <text class="text" x="522" y="218">Network policy</text>
+  <text class="small" x="522" y="236">allow · deny · ask, per host</text>
+  <text class="small" x="522" y="252">ask: a dialog per connection</text>
+  <text class="small" x="522" y="268">agent's hosts always allowed</text>
 
-  <rect class="box inner" x="316" y="254" width="378" height="160" rx="8"/>
-  <text class="title" x="330" y="276">Host listeners</text>
-  <text class="small" x="440" y="276">(called from the sandbox)</text>
-  <rect class="box inner" x="330" y="288" width="170" height="54" rx="6"/>
-  <text class="text" x="342" y="310">open-url :3129</text>
-  <text class="small" x="342" y="328">browser, login callback</text>
-  <rect class="box inner" x="510" y="288" width="170" height="54" rx="6"/>
-  <text class="text" x="522" y="310">clipboard :3130</text>
-  <text class="small" x="522" y="328">images in, text out</text>
-  <rect class="box inner" x="330" y="350" width="170" height="54" rx="6"/>
-  <text class="text" x="342" y="372">file requests :3131</text>
-  <text class="small" x="342" y="390">dropped files, after a dialog</text>
-  <rect class="box inner" x="510" y="350" width="170" height="54" rx="6"/>
-  <text class="text" x="522" y="372">agent exits :3132</text>
-  <text class="small" x="522" y="390">running set, --notify</text>
+  <rect class="box inner" x="316" y="304" width="378" height="160" rx="8"/>
+  <text class="title" x="330" y="326">Host listeners</text>
+  <text class="small" x="440" y="326">(called from the sandbox)</text>
+  <rect class="box inner" x="330" y="338" width="170" height="54" rx="6"/>
+  <text class="text" x="342" y="360">open-url :3129</text>
+  <text class="small" x="342" y="378">browser, login callback</text>
+  <rect class="box inner" x="510" y="338" width="170" height="54" rx="6"/>
+  <text class="text" x="522" y="360">clipboard :3130</text>
+  <text class="small" x="522" y="378">images in, text out</text>
+  <rect class="box inner" x="330" y="400" width="170" height="54" rx="6"/>
+  <text class="text" x="342" y="422">file requests :3131</text>
+  <text class="small" x="342" y="440">dropped files, after a dialog</text>
+  <rect class="box inner" x="510" y="400" width="170" height="54" rx="6"/>
+  <text class="text" x="522" y="422">agent exits :3132</text>
+  <text class="small" x="522" y="440">running set, --notify</text>
 
-  <text class="text" x="316" y="440">running set: exits when empty and idle</text>
-  <text class="text" x="316" y="460">settings sync every 1s: mirror + links</text>
-  <text class="text" x="316" y="480">prepares a run (sandbox::setup): container create</text>
+  <text class="text" x="316" y="490">running set: exits when empty and idle</text>
+  <text class="text" x="316" y="510">settings sync every 1s: mirror + links</text>
+  <text class="text" x="316" y="530">prepares a run (sandbox::setup): container create</text>
 
   <!-- Storage -->
-  <rect class="box store" x="40" y="540" width="330" height="128" rx="8"/>
-  <text class="title" x="54" y="564">Application Support/container-sandbox</text>
-  <text class="text" x="54" y="586">sandboxes/&lt;name&gt;: start.sh, agent.sh, bin/, ca.pem</text>
-  <text class="text" x="54" y="606">sandbox-settings/&lt;name&gt;/claude: its own config</text>
-  <text class="text" x="54" y="626">read-only-mirror/&lt;name&gt;: your settings, copied</text>
-  <text class="text" x="54" y="646">mount-sources/&lt;name&gt;: links to read-write folders</text>
+  <rect class="box store" x="40" y="590" width="330" height="128" rx="8"/>
+  <text class="title" x="54" y="614">Application Support/container-sandbox</text>
+  <text class="text" x="54" y="636">sandboxes/&lt;name&gt;: start.sh, agent.sh, bin/, ca.pem</text>
+  <text class="text" x="54" y="656">sandbox-settings/&lt;name&gt;/claude: its own config</text>
+  <text class="text" x="54" y="676">read-only-mirror/&lt;name&gt;: your settings, copied</text>
+  <text class="text" x="54" y="696">mount-sources/&lt;name&gt;: links to read-write folders</text>
 
-  <rect class="box store" x="390" y="540" width="170" height="70" rx="8"/>
-  <text class="title" x="404" y="564">Keychain</text>
-  <text class="text" x="404" y="586">real credentials</text>
+  <rect class="box store" x="390" y="590" width="170" height="70" rx="8"/>
+  <text class="title" x="404" y="614">Keychain</text>
+  <text class="text" x="404" y="636">real credentials</text>
 
-  <rect class="box store" x="40" y="700" width="330" height="96" rx="8"/>
-  <text class="title" x="54" y="724">~/.claude (config home)</text>
-  <text class="text" x="54" y="746">CLAUDE.md, settings, skills, …: mirrored, read-only</text>
-  <text class="text" x="54" y="766">projects/&lt;workspace&gt;: shared, read-write</text>
-  <text class="small" x="54" y="786">sessions continue on either side</text>
+  <rect class="box store" x="40" y="750" width="330" height="96" rx="8"/>
+  <text class="title" x="54" y="774">~/.claude (config home)</text>
+  <text class="text" x="54" y="796">CLAUDE.md, settings, skills, …: mirrored, read-only</text>
+  <text class="text" x="54" y="816">projects/&lt;workspace&gt;: shared, read-write</text>
+  <text class="small" x="54" y="836">sessions continue on either side</text>
 
-  <rect class="box store" x="390" y="700" width="320" height="96" rx="8"/>
-  <text class="title" x="404" y="724">Workspace folder</text>
-  <text class="text" x="404" y="746">mounted at the same path</text>
-  <text class="text" x="404" y="766">read-only with --ro</text>
+  <rect class="box store" x="390" y="750" width="320" height="96" rx="8"/>
+  <text class="title" x="404" y="774">Workspace folder</text>
+  <text class="text" x="404" y="796">mounted at the same path</text>
+  <text class="text" x="404" y="816">read-only with --ro</text>
 
   <!-- Sandbox -->
   <rect class="box sandbox" x="780" y="128" width="324" height="504" rx="10"/>
@@ -157,7 +165,7 @@
   <text class="edge-label" x="246" y="452">starts</text>
 
   <!-- Daemon and Keychain, egress and the Internet -->
-  <path class="edge-both" d="M475,500 V540"/>
+  <path class="edge-both" d="M475,550 V590"/>
   <path class="edge" d="M600,162 V68"/>
 
   <!-- The sandbox calls into the daemon -->
@@ -169,9 +177,9 @@
   <text class="edge-label" x="702" y="394">exit report</text>
 
   <!-- Mounts into the sandbox -->
-  <path class="edge-dashed" d="M205,668 V684"/>
-  <path class="edge-dashed" d="M120,700 V684"/>
-  <path class="edge-dashed" d="M550,700 V684"/>
-  <path class="edge-dashed-end" d="M120,684 H932 V632"/>
-  <text class="edge-label" x="760" y="678">mounted into the sandbox</text>
+  <path class="edge-dashed" d="M205,718 V734"/>
+  <path class="edge-dashed" d="M120,750 V734"/>
+  <path class="edge-dashed" d="M550,750 V734"/>
+  <path class="edge-dashed-end" d="M120,734 H932 V632"/>
+  <text class="edge-label" x="760" y="728">mounted into the sandbox</text>
 </svg>
