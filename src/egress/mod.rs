@@ -1,10 +1,13 @@
-//! Egress proxy: passes all traffic through, intercepts only the hosts a `ServiceAuth` claims.
+//! Egress proxy: passes the traffic each sandbox's network policy allows, intercepts only the hosts a
+//! `ServiceAuth` claims.
 
 mod ca;
 mod keychain;
+mod network_policy;
 mod proxy;
 mod service_auth;
 
+pub use network_policy::{NetworkAction, NetworkPolicy};
 pub(crate) use proxy::{Egress, Subnet};
 
 /// The proxy, on every sandbox network's gateway.

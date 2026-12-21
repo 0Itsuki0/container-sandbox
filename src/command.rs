@@ -1,6 +1,10 @@
-use clap::{Parser, Subcommand};
+use std::str::FromStr;
+
+use anyhow::ensure;
+use clap::{Parser, Subcommand, ValueEnum};
 use clap::builder::PossibleValuesParser;
 use container_sandbox::agent;
+use container_sandbox::egress::NetworkPolicy;
 use container_sandbox::sandbox::{PortMapping, Volume};
 
 #[derive(Debug, Parser)]
@@ -51,7 +55,7 @@ pub(crate) enum Command {
         #[arg(value_parser = agent_names())]
         agent: String,
         /// Name of the sandbox to create or continue [default: a new UUID]
-        #[arg(short, long)]
+        #[arg(long)]
         name: Option<String>,
         /// Work on TASK in the background instead of attaching
         #[arg(short, long, value_name = "TASK")]
@@ -68,6 +72,11 @@ pub(crate) enum Command {
         /// by renaming
         #[arg(short, long, value_name = "VOLUME")]
         volume: Vec<Volume>,
+        /// The hosts it may reach: ACTION:all or ACTION:HOSTS:else-ACTION, ACTION being allow, deny or
+        /// ask (a dialog on this Mac per connection); a host matches exactly, *.HOST its subdomains.
+        /// The agent's own hosts are always allowed [default: allow:all]. When the sandbox is created
+        #[arg(short, long, value_name = "POLICY")]
+        network: Option<NetworkPolicy>,
         /// Remove the sandbox when its agent exits (not when it's stopped)
         #[arg(long)]
         rm: bool,
@@ -119,37 +128,31 @@ pub(crate) enum Command {
         /// The sandbox's name, as shown by ls
         name: String,
     },
-    /// Change a sandbox's workspace access, volumes or ports
+    /// Change a sandbox's workspace access, volumes, ports or network policy
     #[command(
-        long_about = "Change a sandbox's workspace access, volumes or ports. Each replaces the sandbox's own \
-            as a whole; what isn't given is kept.\n\n\
+        long_about = "Change a sandbox's workspace access, volumes, ports or network policy. Each replaces \
+            the sandbox's own as a whole; what isn't given is kept.\n\n\
             The workspace's access and the volumes are built into its container: changing them rebuilds \
-            it, losing what was installed in it. Ports apply from its next start.\n\n\
+            it, losing what was installed in it. Ports and the network policy apply from its next start.\n\n\
             A running sandbox isn't changed: stop it first, or use --force.",
-        after_help = "Examples:\n  container-sandbox update api -p 8080:3000\n  container-sandbox update api --ro -v ~/data\n  container-sandbox update api --no-ports"
+        after_help = "Examples:\n  container-sandbox update api -p 8080:3000\n  container-sandbox update api -a ro -v ~/data\n  container-sandbox update api -p none\n  container-sandbox update api -n allow:github.com:else-deny"
     )]
     #[command(group = clap::ArgGroup::new("change").required(true).multiple(true))]
     Update {
         /// The sandbox's name, as shown by ls
         name: String,
-        /// Mount the workspace read-only
-        #[arg(short, long, group = "change", conflicts_with = "rw")]
-        ro: bool,
-        /// Mount the workspace read-write
-        #[arg(long, group = "change")]
-        rw: bool,
-        /// The volumes, replacing its own: HOST[:TARGET][:ro] or NAME:TARGET[:ro]
-        #[arg(short, long, value_name = "VOLUME", group = "change", conflicts_with = "no_volumes")]
-        volume: Vec<Volume>,
-        /// No volumes
-        #[arg(long, group = "change")]
-        no_volumes: bool,
-        /// The ports, replacing its own: [HOST_IP:]HOST_PORT:CONTAINER_PORT
-        #[arg(short, long, value_name = "PORTS", group = "change", conflicts_with = "no_ports")]
-        publish: Vec<PortMapping>,
-        /// No ports
-        #[arg(long, group = "change")]
-        no_ports: bool,
+        /// How the workspace is mounted
+        #[arg(short, long, group = "change")]
+        access: Option<Access>,
+        /// The volumes, replacing its own: HOST[:TARGET][:ro] or NAME:TARGET[:ro]; none for no volumes
+        #[arg(short, long, value_name = "VOLUME", group = "change")]
+        volume: Vec<ValueOrNone<Volume>>,
+        /// The ports, replacing its own: [HOST_IP:]HOST_PORT:CONTAINER_PORT; none for no ports
+        #[arg(short, long, value_name = "PORTS", group = "change")]
+        publish: Vec<ValueOrNone<PortMapping>>,
+        /// The network policy, replacing its own: ACTION:all or ACTION:HOSTS:else-ACTION
+        #[arg(short, long, value_name = "POLICY", group = "change")]
+        network: Option<NetworkPolicy>,
         /// Update the sandbox even if it is running
         #[arg(short, long)]
         force: bool,
@@ -184,6 +187,47 @@ pub(crate) enum DaemonCommand {
     /// Run the daemon in this process
     #[command(long_about = "Run the daemon in this process: what start launches in the background.")]
     Run,
+}
+
+/// How `update` mounts the workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Access {
+    /// Read-only
+    Ro,
+    /// Read-write
+    Rw,
+}
+
+/// One `update -v` or `-p` value, or `none`: no volumes or ports.
+#[derive(Clone, Debug)]
+pub(crate) enum ValueOrNone<T> {
+    Value(T),
+    None,
+}
+
+impl<T: FromStr<Err = anyhow::Error>> FromStr for ValueOrNone<T> {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> anyhow::Result<Self> {
+        if text == "none" { Ok(Self::None) } else { text.parse().map(Self::Value) }
+    }
+}
+
+/// `values` as a replacement: `None` keeps the sandbox's own (none given), `none` alone empties them.
+pub(crate) fn replacement<T>(values: Vec<ValueOrNone<T>>, option: &str) -> anyhow::Result<Option<Vec<T>>> {
+    if values.is_empty() {
+        return Ok(None);
+    }
+    let count = values.len();
+    let given: Vec<T> = values
+        .into_iter()
+        .filter_map(|value| match value {
+            ValueOrNone::Value(value) => Some(value),
+            ValueOrNone::None => None,
+        })
+        .collect();
+    ensure!(given.is_empty() || given.len() == count, "{option} none can't be given with other {option} values");
+    Ok(Some(given))
 }
 
 /// The agents `run` accepts, from `agent::ALL`.

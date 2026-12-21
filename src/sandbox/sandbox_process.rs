@@ -17,7 +17,7 @@ use super::lock;
 use super::registry::{self, Sandbox};
 use super::{PortMapping, Volume};
 use crate::daemon::{self, DaemonRequest, DaemonResponse};
-use crate::egress::Egress;
+use crate::egress::{Egress, NetworkPolicy};
 use crate::{agent, paths};
 
 /// Like running the agent on the host: the shell's `ANTHROPIC_API_KEY` is offered, Claude asks to use it.
@@ -29,6 +29,7 @@ pub fn run(
     notify_on_exit: bool,
     publish: Vec<PortMapping>,
     volumes: Vec<Volume>,
+    network: Option<NetworkPolicy>,
     remove_after_run: bool,
     read_only: bool,
 ) -> Result<()> {
@@ -44,7 +45,7 @@ pub fn run(
     if let Some(requested_name) = &name
         && let Some(existing) = registry::find(requested_name)?
     {
-        warn_creation_settings_ignored(&existing, read_only, &publish, &volumes);
+        warn_creation_settings_ignored(&existing, read_only, &publish, &volumes, network.as_ref());
         config_home = choose_config_home(requested_name, &existing.config_home, config_home)?;
     }
     let mut request = DaemonRequest::PrepareRun {
@@ -55,6 +56,7 @@ pub fn run(
         notify_on_exit: notify_on_exit && detach_task.is_some(),
         ports: publish,
         volumes,
+        network: network.unwrap_or_default(),
         remove_after_run,
         workspace,
         read_only,
@@ -117,13 +119,14 @@ pub fn update(
     read_only: Option<bool>,
     volumes: Option<Vec<Volume>>,
     ports: Option<Vec<PortMapping>>,
+    network: Option<NetworkPolicy>,
     force: bool,
 ) -> Result<()> {
     let volumes = volumes.map(|volumes| volumes.into_iter().map(Volume::resolved).collect::<Result<Vec<_>>>()).transpose()?;
     if force {
         stop(name)?;
     }
-    let request = DaemonRequest::Update { name: name.to_owned(), read_only, volumes, ports };
+    let request = DaemonRequest::Update { name: name.to_owned(), read_only, volumes, ports, network };
     let (session, response) = daemon::open_session(daemon::connect_to_daemon()?, &request)?;
     daemon::close_session(session);
     let DaemonResponse::Updated { container_rebuilt } = response else {
@@ -146,9 +149,15 @@ pub fn inspect(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// `--ro`, `-p` and `-v` count only when `run` creates a sandbox: for `existing`, say which given
-/// ones differ from its own, which are used.
-fn warn_creation_settings_ignored(existing: &Sandbox, read_only: bool, ports: &[PortMapping], volumes: &[Volume]) {
+/// `--ro`, `-p`, `-v` and `--network` count only when `run` creates a sandbox: for `existing`, say
+/// which given ones differ from its own, which are used.
+fn warn_creation_settings_ignored(
+    existing: &Sandbox,
+    read_only: bool,
+    ports: &[PortMapping],
+    volumes: &[Volume],
+    network: Option<&NetworkPolicy>,
+) {
     let name = &existing.name;
     if read_only && !existing.read_only {
         eprintln!("warning: {name} was created read-write; ignoring --ro (rm it to change)");
@@ -159,6 +168,11 @@ fn warn_creation_settings_ignored(existing: &Sandbox, read_only: bool, ports: &[
     if !volumes.is_empty() && volumes != existing.volumes {
         eprintln!("warning: {name} was created with volumes [{}]; ignoring -v (rm it to change)", volumes_text(&existing.volumes));
     }
+    if let Some(network) = network
+        && *network != existing.network
+    {
+        eprintln!("warning: {name} was created with network {}; ignoring --network (rm it to change)", existing.network);
+    }
 }
 
 /// The sandbox's configuration, before its container starts.
@@ -168,6 +182,7 @@ fn print_configuration(sandbox: &Sandbox) {
     println!("  workspace {} ({access})", sandbox.workspace.display());
     println!("  ports     {}", or_none(ports_text(&sandbox.ports)));
     println!("  volumes   {}", or_none(volumes_text(&sandbox.volumes)));
+    println!("  network   {}", sandbox.network);
     if sandbox.remove_after_run {
         println!("  removed   when its agent exits (--rm)");
     }
@@ -188,15 +203,15 @@ fn or_none(text: String) -> String {
 /// Every sandbox, running or stopped, read from the registry and `container`: no daemon.
 pub fn ls() -> Result<()> {
     println!(
-        "{:<38} {:<8} {:<9} {:<38} {:<17} {:<6} {:<24} {:<32} WORKSPACE",
-        "NAME", "AGENT", "STATUS", "SESSION", "CREATED", "ACCESS", "PORTS", "VOLUMES"
+        "{:<38} {:<8} {:<9} {:<38} {:<17} {:<6} {:<24} {:<32} {:<32} WORKSPACE",
+        "NAME", "AGENT", "STATUS", "SESSION", "CREATED", "ACCESS", "PORTS", "VOLUMES", "NETWORK"
     );
     let states = container_states()?;
     for sandbox in registry::list()? {
         // No container: stopped; the next `run` creates it.
         let state = states.get(&sandbox.container_id).copied().unwrap_or(ContainerState::Stopped);
         println!(
-            "{:<38} {:<8} {:<9} {:<38} {:<17} {:<6} {:<24} {:<32} {}",
+            "{:<38} {:<8} {:<9} {:<38} {:<17} {:<6} {:<24} {:<32} {:<32} {}",
             sandbox.name,
             sandbox.agent,
             state.to_string(),
@@ -205,6 +220,7 @@ pub fn ls() -> Result<()> {
             if sandbox.read_only { "ro" } else { "rw" },
             ports_text(&sandbox.ports),
             volumes_text(&sandbox.volumes),
+            sandbox.network.to_string(),
             sandbox.workspace.display()
         );
     }

@@ -33,6 +33,7 @@ const READ_ONLY_ENTRY_SETTINGS: [&str; 5] = ["rules", "agents", "commands", "ski
 const PROJECTS_DIR: &str = "projects";
 const API_HOSTS: [&str; 2] = ["api.anthropic.com", "mcp-proxy.anthropic.com"];
 const TOKEN_HOST: &str = "platform.claude.com";
+const INTERCEPTED_HOSTS: [&str; 3] = [API_HOSTS[0], API_HOSTS[1], TOKEN_HOST];
 const TOKEN_PATH: &str = "/v1/oauth/token";
 const PLACEHOLDER_ACCESS_TOKEN: &str = "sk-ant-oat01-proxy-managed";
 const PLACEHOLDER_REFRESH_TOKEN: &str = "sk-ant-ort01-proxy-managed";
@@ -292,8 +293,8 @@ impl ServiceAuth for Claude {
         "anthropic"
     }
 
-    fn intercepts(&self, host: &str) -> bool {
-        host == TOKEN_HOST || API_HOSTS.contains(&host)
+    fn intercepted_hosts(&self) -> &'static [&'static str] {
+        &INTERCEPTED_HOSTS
     }
 
     fn credential(&self) -> Option<Credential> {
@@ -366,10 +367,7 @@ mod tests {
     #[test]
     fn intercepts_only_anthropic_hosts() {
         let claude = Claude::new(None);
-        assert!(claude.intercepts("api.anthropic.com"));
-        assert!(claude.intercepts("mcp-proxy.anthropic.com"));
-        assert!(claude.intercepts("platform.claude.com"));
-        assert!(!claude.intercepts("github.com"));
+        assert_eq!(claude.intercepted_hosts(), ["api.anthropic.com", "mcp-proxy.anthropic.com", "platform.claude.com"]);
     }
 
     #[tokio::test]

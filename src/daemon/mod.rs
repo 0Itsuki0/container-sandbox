@@ -17,6 +17,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::egress::NetworkPolicy;
 use crate::sandbox::{PortMapping, Volume};
 
 pub use daemon_process::{
@@ -40,6 +41,8 @@ pub enum DaemonRequest {
         ports: Vec<PortMapping>,
         /// The user's mounts, resolved. For a new sandbox, like `ports`.
         volumes: Vec<Volume>,
+        /// For a new sandbox, like `ports`.
+        network: NetworkPolicy,
         /// Remove the sandbox when this run's agent exits by itself (`run --rm`).
         remove_after_run: bool,
         workspace: PathBuf,
@@ -56,6 +59,7 @@ pub enum DaemonRequest {
         read_only: Option<bool>,
         volumes: Option<Vec<Volume>>,
         ports: Option<Vec<PortMapping>>,
+        network: Option<NetworkPolicy>,
     },
     /// Drop what the daemon holds of sandbox `name` (its proxy route, its running entry), before
     /// the CLI stops or removes it: a stop asked for doesn't notify.

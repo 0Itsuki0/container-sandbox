@@ -16,7 +16,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
 use super::http::{read_request, respond};
-use super::{quote_for_applescript, run_applescript, write_executable};
+use super::{ask_allow_or_deny, write_executable};
 use crate::egress::Egress;
 use crate::sandbox::registry;
 
@@ -49,8 +49,6 @@ pub(super) fn start_script_lines(gateway: Ipv4Addr, bin_in_container: &str) -> S
 const MAX_REQUEST_BYTES: usize = 4 << 20;
 /// Larger copies are refused: a dropped folder can be anything.
 const MAX_COPY_BYTES: u64 = 512 << 20;
-/// The dialog closes as Deny if left unanswered.
-const DIALOG_TIMEOUT_SECONDS: u32 = 60;
 
 /// Serve requests one at a time: one dialog at a time.
 pub(super) fn serve(bind: SocketAddr, egress: &Egress) {
@@ -146,21 +144,14 @@ fn absolute_paths_in(prompt: &str) -> Vec<String> {
     found
 }
 
-/// Ask on the Mac. Unanswered within `DIALOG_TIMEOUT_SECONDS`: denied.
+/// Ask on the Mac.
 fn ask_user_permission(sandbox_name: &str, paths: &[PathBuf]) -> Result<bool> {
     let list: Vec<String> = paths.iter().map(|path| path.display().to_string()).collect();
     let message = format!(
         "Sandbox {sandbox_name} asks for these files from this Mac:\n\n{}\n\nCopy them into the sandbox?",
         list.join("\n")
     );
-    let script = format!(
-        "display dialog {} with title \"container-sandbox\" buttons {{\"Deny\", \"Allow\"}} \
-         default button \"Deny\" cancel button \"Deny\" giving up after {DIALOG_TIMEOUT_SECONDS}",
-        quote_for_applescript(&message)
-    );
-    let output = run_applescript(&script)?;
-    let dialog_result = String::from_utf8_lossy(&output.stdout);
-    Ok(dialog_result.contains("button returned:Allow") && !dialog_result.contains("gave up:true"))
+    Ok(ask_allow_or_deny(&message)?)
 }
 
 /// Bytes under `path`, symlinks not followed.

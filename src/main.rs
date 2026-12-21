@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::Parser;
-use command::{Command, DaemonCommand};
+use command::{Access, Command, DaemonCommand, replacement};
 use container_sandbox::daemon;
 use container_sandbox::sandbox::sandbox_process;
 
@@ -17,8 +17,8 @@ fn main() -> Result<()> {
             DaemonCommand::Logs => print!("{}", std::fs::read_to_string(daemon::log_path()?).unwrap_or_default()),
             DaemonCommand::Run => daemon::run()?,
         },
-        Command::Run { agent, name, detach, notify, publish, volume, rm, ro } => {
-            sandbox_process::run(agent, name, detach, notify, publish, volume, rm, ro)?
+        Command::Run { agent, name, detach, notify, publish, volume, network, rm, ro } => {
+            sandbox_process::run(agent, name, detach, notify, publish, volume, network, rm, ro)?
         }
         Command::Stop { name } => sandbox_process::stop(&name)?,
         Command::Rm { names, all, force } => {
@@ -28,11 +28,11 @@ fn main() -> Result<()> {
         Command::Prune => sandbox_process::prune()?,
         Command::Ls => sandbox_process::ls()?,
         Command::Inspect { name } => sandbox_process::inspect(&name)?,
-        Command::Update { name, ro, rw, volume, no_volumes, publish, no_ports, force } => {
-            let read_only = (ro || rw).then_some(ro);
-            let volumes = (no_volumes || !volume.is_empty()).then_some(volume);
-            let ports = (no_ports || !publish.is_empty()).then_some(publish);
-            sandbox_process::update(&name, read_only, volumes, ports, force)?
+        Command::Update { name, access, volume, publish, network, force } => {
+            let read_only = access.map(|access| access == Access::Ro);
+            let volumes = replacement(volume, "-v")?;
+            let ports = replacement(publish, "-p")?;
+            sandbox_process::update(&name, read_only, volumes, ports, network, force)?
         }
     }
     // ensure!(

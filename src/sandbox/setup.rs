@@ -14,7 +14,7 @@ use super::container::{ContainerState, container_image, container_states, networ
 use super::registry::{self, Sandbox};
 use super::{PortMapping, Volume, lock, mirror};
 use crate::agent::{self, AgentProvider, Mount, Sharing, StartMode};
-use crate::egress::{PROXY_PORT, Subnet};
+use crate::egress::{NetworkPolicy, PROXY_PORT, Subnet};
 use crate::paths;
 use crate::shell::quote;
 
@@ -68,12 +68,14 @@ pub(crate) struct Prepared {
     pub(crate) subnet: Subnet,
     /// Its published ports, for this run.
     pub(crate) ports: Vec<PortMapping>,
+    /// Its network policy, for this run's proxy route.
+    pub(crate) network: NetworkPolicy,
     /// Removed when this run's agent exits by itself (`run --rm`).
     pub(crate) remove_after_run: bool,
 }
 
-/// Create sandbox `name` (or a new uuid) if missing, with `ports`, `volumes` and the workspace's
-/// access (they count only then), its container if missing, and write its scripts for this run, for `provider` (this run's credential). `ca_pem`: the proxy's CA.
+/// Create sandbox `name` (or a new uuid) if missing, with `ports`, `volumes`, `network` and the
+/// workspace's access (they count only then), its container if missing, and write its scripts for this run, for `provider` (this run's credential). `ca_pem`: the proxy's CA.
 pub(crate) fn prepare(
     name: Option<String>,
     agent: &str,
@@ -81,6 +83,7 @@ pub(crate) fn prepare(
     detach_task: Option<&str>,
     ports: &[PortMapping],
     volumes: &[Volume],
+    network: &NetworkPolicy,
     remove_after_run: bool,
     workspace: &Workspace,
     ca_pem: &str,
@@ -98,10 +101,11 @@ pub(crate) fn prepare(
                 sandbox.workspace.display(),
                 workspace.path.display()
             );
-            // `--ro`, ports and volumes count only when it's created: its own are used (the CLI warns).
+            // `--ro`, ports, volumes and the network policy count only when it's created: its own
+            // are used (the CLI warns).
             (sandbox, false)
         }
-        None => match create(&name, agent, provider, ports, volumes, workspace, ca_pem, services) {
+        None => match create(&name, agent, provider, ports, volumes, network, workspace, ca_pem, services) {
             Ok(sandbox) => (sandbox, true),
             // Nothing of it was recorded: neither is its lock.
             Err(error) => {
@@ -166,6 +170,7 @@ pub(crate) fn prepare(
         running,
         subnet,
         ports: sandbox.ports,
+        network: sandbox.network,
         remove_after_run: sandbox.remove_after_run,
     })
 }
@@ -175,12 +180,13 @@ pub(crate) struct SettingsUpdate {
     pub(crate) read_only: Option<bool>,
     pub(crate) volumes: Option<Vec<Volume>>,
     pub(crate) ports: Option<Vec<PortMapping>>,
+    pub(crate) network: Option<NetworkPolicy>,
 }
 
 /// Apply `changes` to stopped sandbox `name`. The workspace's access and the volumes are fixed in
 /// its container: if they change, the container is rebuilt now, a new one created before the old
-/// one is removed, so a failure leaves the sandbox as it was. Ports aren't: the next start reads
-/// them. Returns whether the container was rebuilt.
+/// one is removed, so a failure leaves the sandbox as it was. Ports and the network policy aren't:
+/// the next start reads them. Returns whether the container was rebuilt.
 pub(crate) fn update(
     name: &str,
     changes: SettingsUpdate,
@@ -193,6 +199,8 @@ pub(crate) fn update(
         container_states()?.get(&sandbox.container_id) != Some(&ContainerState::Running),
         "sandbox {name} is running: stop it first, or update it with --force"
     );
+    let provider =
+        agent::get(&sandbox.agent, None).with_context(|| format!("unsupported agent: {}", sandbox.agent))?;
     let built_in_container = (sandbox.read_only, sandbox.volumes.clone());
     if let Some(read_only) = changes.read_only {
         sandbox.read_only = read_only;
@@ -206,10 +214,12 @@ pub(crate) fn update(
     if let Some(ports) = changes.ports {
         sandbox.ports = ports;
     }
+    if let Some(network) = changes.network {
+        network.ensure_lists_none_of(provider.intercepted_hosts())?;
+        sandbox.network = network;
+    }
     let rebuild = (sandbox.read_only, sandbox.volumes.clone()) != built_in_container;
     if rebuild {
-        let provider =
-            agent::get(&sandbox.agent, None).with_context(|| format!("unsupported agent: {}", sandbox.agent))?;
         let old_container_id = std::mem::replace(&mut sandbox.container_id, uuid::Uuid::new_v4().to_string());
         ensure_network(name)?;
         write_ca_and_helpers(name, ca_pem, services)?;
@@ -279,10 +289,12 @@ fn create(
     provider: &dyn AgentProvider,
     ports: &[PortMapping],
     volumes: &[Volume],
+    network_policy: &NetworkPolicy,
     workspace: &Workspace,
     ca_pem: &str,
     services: &dyn HostServices,
 ) -> Result<Sandbox> {
+    network_policy.ensure_lists_none_of(provider.intercepted_hosts())?;
     let network = network_name(name);
     run_container(&["network", "create", "--internal", &network])?;
     let sandbox = Sandbox {
@@ -296,6 +308,7 @@ fn create(
         config_home: workspace.config_home.clone(),
         ports: ports.to_vec(),
         volumes: volumes.to_vec(),
+        network: network_policy.clone(),
         remove_after_run: false,
     };
     for volume in volumes {

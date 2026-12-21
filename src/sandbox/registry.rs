@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{PortMapping, Volume, ensure_valid_name};
+use crate::egress::NetworkPolicy;
 use crate::paths;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -33,6 +34,8 @@ pub(crate) struct Sandbox {
     pub(crate) ports: Vec<PortMapping>,
     /// The user's mounts (`-v`), built into its container.
     pub(crate) volumes: Vec<Volume>,
+    /// Which hosts it may reach (`--network`); read when a run starts, like `ports`.
+    pub(crate) network: NetworkPolicy,
     /// Set by `run --rm` for the run in progress: removed when its agent exits by itself (a stop
     /// asked for keeps it). Kept here, not only in the daemon: a restarted daemon still knows.
     pub(crate) remove_after_run: bool,

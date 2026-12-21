@@ -7,6 +7,8 @@
 //! - `file_requests`: files from the Mac a prompt names
 //! - `agent_exits`: the agent's exit, reported by `start.sh`
 //! - `http`: the minimal HTTP they all speak
+//!
+//! And the dialog the egress proxy asks for a network policy's `ask` (`ask_to_connect`).
 
 mod agent_exits;
 mod clipboard;
@@ -20,7 +22,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::Result;
@@ -69,6 +71,36 @@ impl HostServices for HostListeners {
     fn run_agent_lines(&self, agent_script: &str) -> String {
         agent_exits::run_agent_lines(agent_script)
     }
+}
+
+/// A dialog closes as Deny if left unanswered.
+const DIALOG_TIMEOUT_SECONDS: u32 = 60;
+
+/// One network dialog at a time: a sandbox opening many connections queues them, not a stack of
+/// dialogs.
+static NETWORK_DIALOG: Mutex<()> = Mutex::new(());
+
+/// Whether sandbox `sandbox_name` may connect to `host`: asked on the Mac, for this connection only
+/// (the proxy's `AskUser`). A dialog that fails to show: denied.
+pub(super) fn ask_to_connect(sandbox_name: &str, host: &str) -> bool {
+    let _one_at_a_time = NETWORK_DIALOG.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let message = format!("Sandbox {sandbox_name} wants to connect to {host}.\n\nAllow this connection?");
+    ask_allow_or_deny(&message).unwrap_or_else(|error| {
+        eprintln!("network dialog for {sandbox_name} failed: {error}");
+        false
+    })
+}
+
+/// Ask `message` on the Mac, Allow or Deny. Unanswered within `DIALOG_TIMEOUT_SECONDS`: denied.
+fn ask_allow_or_deny(message: &str) -> io::Result<bool> {
+    let script = format!(
+        "display dialog {} with title \"container-sandbox\" buttons {{\"Deny\", \"Allow\"}} \
+         default button \"Deny\" cancel button \"Deny\" giving up after {DIALOG_TIMEOUT_SECONDS}",
+        quote_for_applescript(message)
+    );
+    let output = run_applescript(&script)?;
+    let dialog_result = String::from_utf8_lossy(&output.stdout);
+    Ok(dialog_result.contains("button returned:Allow") && !dialog_result.contains("gave up:true"))
 }
 
 /// Run AppleScript `script` (`osascript -e`), its output captured.

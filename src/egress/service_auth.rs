@@ -21,8 +21,9 @@ pub trait ServiceAuth: Send + Sync {
     /// The service's name, e.g. `"anthropic"`. Keys its credential in Keychain.
     fn service(&self) -> &'static str;
 
-    /// Whether to terminate TLS for `host`. Decided at CONNECT, before any request is visible.
-    fn intercepts(&self, host: &str) -> bool;
+    /// The hosts to terminate TLS for (decided at CONNECT, before any request is visible). Its
+    /// credential hosts: always reachable, whatever the sandbox's network policy.
+    fn intercepted_hosts(&self) -> &'static [&'static str];
 
     /// The credential held in memory.
     fn credential(&self) -> Option<Credential>;

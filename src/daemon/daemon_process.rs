@@ -137,7 +137,7 @@ pub fn run() -> Result<()> {
     listener.set_nonblocking(true)?;
 
     let any = Ipv4Addr::UNSPECIFIED;
-    let egress = Arc::new(Egress::start(SocketAddr::from((any, PROXY_PORT)))?);
+    let egress = Arc::new(Egress::start(SocketAddr::from((any, PROXY_PORT)), host_listeners::ask_to_connect)?);
     // No proxy routes and no Keychain reads here: a sandbox gets its route when it's run.
     setup::refresh_ca_and_helpers(egress.ca_cert_pem(), &HostListeners)?;
     // Once, at start: sandboxes already running (this daemon replaced one) keep it up.
@@ -234,6 +234,7 @@ fn handle_request(
             notify_on_exit,
             ports,
             volumes,
+            network,
             remove_after_run,
             workspace,
             read_only,
@@ -250,6 +251,7 @@ fn handle_request(
                 detach_task.as_deref(),
                 &ports,
                 &volumes,
+                &network,
                 remove_after_run,
                 &workspace,
                 egress.ca_cert_pem(),
@@ -257,7 +259,7 @@ fn handle_request(
             )?;
             // Its proxy route, with this run's credential.
             egress.remove(&prepared.name);
-            egress.add(&prepared.name, prepared.subnet, vec![provider])?;
+            egress.add(&prepared.name, prepared.subnet, vec![provider], prepared.network)?;
             // A running one is still running its earlier start: this prepared none.
             if !prepared.running {
                 let port_relays = start_port_relays(&prepared.ports, &prepared.container_id)?;
@@ -289,8 +291,8 @@ fn handle_request(
             }
             DaemonResponse::Done
         }
-        DaemonRequest::Update { name, read_only, volumes, ports } => {
-            let changes = SettingsUpdate { read_only, volumes, ports };
+        DaemonRequest::Update { name, read_only, volumes, ports, network } => {
+            let changes = SettingsUpdate { read_only, volumes, ports, network };
             let container_rebuilt = setup::update(&name, changes, egress.ca_cert_pem(), &HostListeners)?;
             DaemonResponse::Updated { container_rebuilt }
         }

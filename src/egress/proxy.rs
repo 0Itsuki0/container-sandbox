@@ -1,5 +1,6 @@
 //! The proxy core: one proxy for all sandboxes. Each connection belongs to the sandbox whose subnet it
-//! comes from; it tunnels what none of that sandbox's auths intercept, and runs their hooks on the rest.
+//! comes from; it refuses what that sandbox's network policy denies, tunnels what none of its auths
+//! intercept, and runs their hooks on the rest.
 
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -28,7 +29,12 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use super::ca::Ca;
 use super::keychain;
+use super::network_policy::{NetworkAction, NetworkPolicy};
 use super::service_auth::{Body, ServiceAuth, full_body};
+
+/// Asks the user, on this Mac, whether sandbox `sandbox_name` may connect to `host` (a policy's
+/// `ask`). Blocks until answered.
+pub(crate) type AskUser = fn(sandbox_name: &str, host: &str) -> bool;
 
 /// A running proxy. Dropping it stops the proxy.
 pub(crate) struct Egress {
@@ -72,6 +78,7 @@ struct SandboxRoute {
     sandbox_name: String,
     subnet: Subnet,
     auths: Vec<Arc<dyn ServiceAuth>>,
+    network: NetworkPolicy,
 }
 
 impl SandboxRoute {
@@ -79,14 +86,19 @@ impl SandboxRoute {
     fn keychain_account(&self, auth: &dyn ServiceAuth) -> String {
         keychain::account(&self.sandbox_name, auth.service())
     }
+
+    fn auth_intercepting(&self, host: &str) -> Option<Arc<dyn ServiceAuth>> {
+        self.auths.iter().find(|auth| auth.intercepted_hosts().contains(&host)).cloned()
+    }
 }
 
 /// What every proxied connection shares: the sandboxes' routes, the CA it intercepts with, the
-/// connector for upstream TLS.
+/// connector for upstream TLS, how to ask the user.
 struct ProxyShared {
     routes: RwLock<Vec<Arc<SandboxRoute>>>,
     ca: Ca,
     upstream_tls: TlsConnector,
+    ask_user: AskUser,
 }
 
 impl ProxyShared {
@@ -98,7 +110,8 @@ impl ProxyShared {
 
 impl Egress {
     /// Start proxying on `bind` in a background thread. Serves no sandbox until [`Self::add`].
-    pub(crate) fn start(bind: SocketAddr) -> Result<Self> {
+    /// `ask_user`: for a policy's `ask`.
+    pub(crate) fn start(bind: SocketAddr, ask_user: AskUser) -> Result<Self> {
         let ca = Ca::new()?;
         let ca_pem = ca.pem();
         let listener = std::net::TcpListener::bind(bind)?;
@@ -108,6 +121,7 @@ impl Egress {
             routes: RwLock::default(),
             ca,
             upstream_tls: upstream_tls_connector()?,
+            ask_user,
         });
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -125,13 +139,20 @@ impl Egress {
         })
     }
 
-    /// Serve connections from `subnet` as `sandbox_name`, with `auths`.
+    /// Serve connections from `subnet` as `sandbox_name`, with `auths`, as `network` allows.
     /// An auth without a credential gets the one Keychain kept from its last launch.
-    pub(crate) fn add(&self, sandbox_name: &str, subnet: Subnet, auths: Vec<Arc<dyn ServiceAuth>>) -> Result<()> {
+    pub(crate) fn add(
+        &self,
+        sandbox_name: &str,
+        subnet: Subnet,
+        auths: Vec<Arc<dyn ServiceAuth>>,
+        network: NetworkPolicy,
+    ) -> Result<()> {
         let route = SandboxRoute {
             sandbox_name: sandbox_name.to_owned(),
             subnet,
             auths,
+            network,
         };
         for auth in &route.auths {
             if auth.credential().is_none()
@@ -224,27 +245,30 @@ async fn serve(
     }
 }
 
-/// Answer one proxy request: CONNECT opens a tunnel, anything else is plain HTTP.
+/// Answer one proxy request, if the sandbox may reach its host: CONNECT opens a tunnel, anything
+/// else is plain HTTP.
 async fn handle_proxy_request(
     shared: Arc<ProxyShared>,
     route: Arc<SandboxRoute>,
     req: Request<Incoming>,
 ) -> Result<Response<Body>, Infallible> {
+    let Some(authority) = req.uri().authority().cloned() else {
+        return Ok(empty_response(StatusCode::BAD_REQUEST));
+    };
+    let host = authority.host().to_owned();
+    if !may_connect(&shared, &route, &host).await {
+        return Ok(empty_response(StatusCode::FORBIDDEN));
+    }
     if req.method() != Method::CONNECT {
         let res = forward_plain(req).await;
         return Ok(res.unwrap_or_else(|_| empty_response(StatusCode::BAD_GATEWAY)));
     }
-    let Some(authority) = req.uri().authority().cloned() else {
-        return Ok(empty_response(StatusCode::BAD_REQUEST));
-    };
     tokio::spawn(async move {
         let Ok(upgraded) = hyper::upgrade::on(req).await else {
             return;
         };
         let client = TokioIo::new(upgraded);
-        let host = authority.host().to_owned();
-        let auth = route.auths.iter().find(|auth| auth.intercepts(&host)).cloned();
-        let _ = match auth {
+        let _ = match route.auth_intercepting(&host) {
             Some(auth) if authority.port_u16() == Some(443) => {
                 intercept(shared, route, auth, client, host).await
             }
@@ -252,6 +276,23 @@ async fn handle_proxy_request(
         };
     });
     Ok(empty_response(StatusCode::OK))
+}
+
+/// Whether `route`'s sandbox may connect to `host`: its agent's credential hosts always; any other as
+/// its network policy says, asking the user for `ask`.
+async fn may_connect(shared: &ProxyShared, route: &SandboxRoute, host: &str) -> bool {
+    if route.auth_intercepting(host).is_some() {
+        return true;
+    }
+    match route.network.action_for(host) {
+        NetworkAction::Allow => true,
+        NetworkAction::Deny => false,
+        NetworkAction::Ask => {
+            let (ask_user, sandbox_name, host) = (shared.ask_user, route.sandbox_name.clone(), host.to_owned());
+            // The dialog blocks: off the proxy's thread.
+            tokio::task::spawn_blocking(move || ask_user(&sandbox_name, &host)).await.unwrap_or(false)
+        }
+    }
 }
 
 /// Forward a plain `http://` request untouched. Credentials only travel over TLS, so no hooks.
