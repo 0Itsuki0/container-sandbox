@@ -34,12 +34,12 @@ use super::service_auth::{Body, ServiceAuth, full_body};
 
 /// Asks the user, on this Mac, whether sandbox `sandbox_name` may connect to `host` (a policy's
 /// `ask`). Blocks until answered.
-pub(crate) type AskUser = fn(sandbox_name: &str, host: &str) -> bool;
+pub(crate) type AskToConnect = fn(sandbox_name: &str, host: &str) -> bool;
 
 /// A running proxy. Dropping it stops the proxy.
 pub(crate) struct Egress {
     ca_pem: String,
-    shared: Arc<ProxyShared>,
+    state: Arc<ProxyState>,
     shutdown: Option<oneshot::Sender<()>>,
     serving_thread: Option<thread::JoinHandle<()>>,
 }
@@ -93,15 +93,15 @@ impl SandboxRoute {
 }
 
 /// What every proxied connection shares: the sandboxes' routes, the CA it intercepts with, the
-/// connector for upstream TLS, how to ask the user.
-struct ProxyShared {
+/// connector for upstream TLS, the dialog for a policy's `ask`.
+struct ProxyState {
     routes: RwLock<Vec<Arc<SandboxRoute>>>,
     ca: Ca,
     upstream_tls: TlsConnector,
-    ask_user: AskUser,
+    ask_to_connect: AskToConnect,
 }
 
-impl ProxyShared {
+impl ProxyState {
     fn route_for(&self, ip: IpAddr) -> Option<Arc<SandboxRoute>> {
         let routes = self.routes.read().unwrap();
         routes.iter().find(|route| route.subnet.contains(ip)).cloned()
@@ -110,30 +110,30 @@ impl ProxyShared {
 
 impl Egress {
     /// Start proxying on `bind` in a background thread. Serves no sandbox until [`Self::add`].
-    /// `ask_user`: for a policy's `ask`.
-    pub(crate) fn start(bind: SocketAddr, ask_user: AskUser) -> Result<Self> {
+    /// `ask_to_connect`: for a policy's `ask`.
+    pub(crate) fn start(bind: SocketAddr, ask_to_connect: AskToConnect) -> Result<Self> {
         let ca = Ca::new()?;
         let ca_pem = ca.pem();
         let listener = std::net::TcpListener::bind(bind)?;
         listener.set_nonblocking(true)?;
 
-        let shared = Arc::new(ProxyShared {
+        let state = Arc::new(ProxyState {
             routes: RwLock::default(),
             ca,
             upstream_tls: upstream_tls_connector()?,
-            ask_user,
+            ask_to_connect,
         });
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let (shutdown, shutdown_signal) = oneshot::channel();
         let serving_thread = {
-            let shared = shared.clone();
-            thread::spawn(move || runtime.block_on(serve(listener, shared, shutdown_signal)))
+            let state = state.clone();
+            thread::spawn(move || runtime.block_on(serve(listener, state, shutdown_signal)))
         };
         Ok(Self {
             ca_pem,
-            shared,
+            state,
             shutdown: Some(shutdown),
             serving_thread: Some(serving_thread),
         })
@@ -162,13 +162,13 @@ impl Egress {
                 auth.set_credential(cred);
             }
         }
-        self.shared.routes.write().unwrap().push(Arc::new(route));
+        self.state.routes.write().unwrap().push(Arc::new(route));
         Ok(())
     }
 
     /// Stop serving `sandbox_name`.
     pub(crate) fn remove(&self, sandbox_name: &str) {
-        let mut routes = self.shared.routes.write().unwrap();
+        let mut routes = self.state.routes.write().unwrap();
         routes.retain(|route| route.sandbox_name != sandbox_name);
     }
 
@@ -179,7 +179,7 @@ impl Egress {
 
     /// The sandbox whose subnet `ip` is in.
     pub(crate) fn sandbox_of(&self, ip: IpAddr) -> Option<String> {
-        self.shared.route_for(ip).map(|route| route.sandbox_name.clone())
+        self.state.route_for(ip).map(|route| route.sandbox_name.clone())
     }
 
     /// The CA certificate (PEM) the container must trust.
@@ -219,7 +219,7 @@ fn empty_response(code: StatusCode) -> Response<Body> {
 
 async fn serve(
     listener: std::net::TcpListener,
-    shared: Arc<ProxyShared>,
+    state: Arc<ProxyState>,
     mut shutdown_signal: oneshot::Receiver<()>,
 ) {
     let Ok(listener) = TcpListener::from_std(listener) else {
@@ -231,10 +231,10 @@ async fn serve(
             accepted = listener.accept() => {
                 let Ok((stream, peer)) = accepted else { continue };
                 // Only registered sandboxes; anything else (LAN, other networks) is dropped.
-                let Some(route) = shared.route_for(peer.ip()) else { continue };
-                let shared = shared.clone();
+                let Some(route) = state.route_for(peer.ip()) else { continue };
+                let state = state.clone();
                 tokio::spawn(async move {
-                    let service = service_fn(move |req| handle_proxy_request(shared.clone(), route.clone(), req));
+                    let service = service_fn(move |req| handle_proxy_request(state.clone(), route.clone(), req));
                     let _ = http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), service)
                         .with_upgrades()
@@ -248,7 +248,7 @@ async fn serve(
 /// Answer one proxy request, if the sandbox may reach its host: CONNECT opens a tunnel, anything
 /// else is plain HTTP.
 async fn handle_proxy_request(
-    shared: Arc<ProxyShared>,
+    state: Arc<ProxyState>,
     route: Arc<SandboxRoute>,
     req: Request<Incoming>,
 ) -> Result<Response<Body>, Infallible> {
@@ -256,7 +256,7 @@ async fn handle_proxy_request(
         return Ok(empty_response(StatusCode::BAD_REQUEST));
     };
     let host = authority.host().to_owned();
-    if !may_connect(&shared, &route, &host).await {
+    if !may_connect(&state, &route, &host).await {
         return Ok(empty_response(StatusCode::FORBIDDEN));
     }
     if req.method() != Method::CONNECT {
@@ -270,7 +270,7 @@ async fn handle_proxy_request(
         let client = TokioIo::new(upgraded);
         let _ = match route.auth_intercepting(&host) {
             Some(auth) if authority.port_u16() == Some(443) => {
-                intercept(shared, route, auth, client, host).await
+                intercept(state, route, auth, client, host).await
             }
             _ => tunnel(client, &authority).await,
         };
@@ -280,7 +280,7 @@ async fn handle_proxy_request(
 
 /// Whether `route`'s sandbox may connect to `host`: its agent's credential hosts always; any other as
 /// its network policy says, asking the user for `ask`.
-async fn may_connect(shared: &ProxyShared, route: &SandboxRoute, host: &str) -> bool {
+async fn may_connect(state: &ProxyState, route: &SandboxRoute, host: &str) -> bool {
     if route.auth_intercepting(host).is_some() {
         return true;
     }
@@ -288,9 +288,9 @@ async fn may_connect(shared: &ProxyShared, route: &SandboxRoute, host: &str) -> 
         NetworkAction::Allow => true,
         NetworkAction::Deny => false,
         NetworkAction::Ask => {
-            let (ask_user, sandbox_name, host) = (shared.ask_user, route.sandbox_name.clone(), host.to_owned());
+            let (ask_to_connect, sandbox_name, host) = (state.ask_to_connect, route.sandbox_name.clone(), host.to_owned());
             // The dialog blocks: off the proxy's thread.
-            tokio::task::spawn_blocking(move || ask_user(&sandbox_name, &host)).await.unwrap_or(false)
+            tokio::task::spawn_blocking(move || ask_to_connect(&sandbox_name, &host)).await.unwrap_or(false)
         }
     }
 }
@@ -320,22 +320,22 @@ async fn tunnel(mut client: TokioIo<Upgraded>, authority: &Authority) -> Result<
 
 /// Terminate TLS for `host` and send each request through `auth`'s hooks.
 async fn intercept(
-    shared: Arc<ProxyShared>,
+    state: Arc<ProxyState>,
     route: Arc<SandboxRoute>,
     auth: Arc<dyn ServiceAuth>,
     client: TokioIo<Upgraded>,
     host: String,
 ) -> Result<()> {
-    let tls = TlsAcceptor::from(shared.ca.server_config(&host)?)
+    let tls = TlsAcceptor::from(state.ca.server_config(&host)?)
         .accept(client)
         .await?;
     // One upstream connection per client connection, reused across its requests.
     let upstream = Arc::new(Mutex::new(None));
     let service = service_fn(move |req| {
-        let (shared, route, auth) = (shared.clone(), route.clone(), auth.clone());
+        let (state, route, auth) = (state.clone(), route.clone(), auth.clone());
         let (host, upstream) = (host.clone(), upstream.clone());
         async move {
-            let res = forward_intercepted(&shared, &route, auth.as_ref(), &host, &upstream, req).await;
+            let res = forward_intercepted(&state, &route, auth.as_ref(), &host, &upstream, req).await;
             Ok::<_, Infallible>(res.unwrap_or_else(|_| empty_response(StatusCode::BAD_GATEWAY)))
         }
     });
@@ -346,7 +346,7 @@ async fn intercept(
 }
 
 async fn forward_intercepted(
-    shared: &ProxyShared,
+    state: &ProxyState,
     route: &SandboxRoute,
     auth: &dyn ServiceAuth,
     host: &str,
@@ -374,7 +374,7 @@ async fn forward_intercepted(
     let mut upstream = upstream.lock().await;
     let sender = match upstream.take() {
         Some(sender) if !sender.is_closed() => upstream.insert(sender),
-        _ => upstream.insert(connect_upstream(shared, host).await?),
+        _ => upstream.insert(connect_upstream(state, host).await?),
     };
     sender.ready().await?;
     let res = sender.send_request(req).await?.map(BodyExt::boxed);
@@ -388,9 +388,9 @@ async fn forward_intercepted(
     Ok(res)
 }
 
-async fn connect_upstream(shared: &ProxyShared, host: &str) -> Result<SendRequest<Body>> {
+async fn connect_upstream(state: &ProxyState, host: &str) -> Result<SendRequest<Body>> {
     let tcp = TcpStream::connect((host, 443)).await?;
-    let tls = shared
+    let tls = state
         .upstream_tls
         .connect(ServerName::try_from(host.to_owned())?, tcp)
         .await?;

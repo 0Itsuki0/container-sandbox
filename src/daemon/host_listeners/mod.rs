@@ -77,17 +77,17 @@ impl HostServices for HostListeners {
 /// A dialog closes as Deny if left unanswered.
 const DIALOG_TIMEOUT_SECONDS: u32 = 60;
 
-/// One network dialog at a time: a sandbox opening many connections queues them, not a stack of
+/// One connect dialog at a time: a sandbox opening many connections queues them, not a stack of
 /// dialogs.
-static NETWORK_DIALOG: Mutex<()> = Mutex::new(());
+static CONNECT_DIALOG_LOCK: Mutex<()> = Mutex::new(());
 
 /// Whether sandbox `sandbox_name` may connect to `host`: asked on the Mac, for this connection only
-/// (the proxy's `AskUser`). A dialog that fails to show: denied.
+/// (the proxy's `AskToConnect`). A dialog that fails to show: denied.
 pub(super) fn ask_to_connect(sandbox_name: &str, host: &str) -> bool {
-    let _one_at_a_time = NETWORK_DIALOG.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _one_at_a_time = CONNECT_DIALOG_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let message = format!("Sandbox {sandbox_name} wants to connect to {host}.\n\nAllow this connection?");
     ask_allow_or_deny(&message).unwrap_or_else(|error| {
-        eprintln!("network dialog for {sandbox_name} failed: {error}");
+        eprintln!("connect dialog for {sandbox_name} failed: {error}");
         false
     })
 }

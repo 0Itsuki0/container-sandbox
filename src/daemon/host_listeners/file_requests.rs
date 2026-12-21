@@ -89,7 +89,7 @@ fn handle_file_request(stream: &mut TcpStream, sandbox_name: &str) -> Result<()>
             !mounted_at_same_path.iter().any(|mounted| real.starts_with(mounted))
         })
         .collect();
-    let paths = if paths.is_empty() { paths } else { ask_user_which_paths(sandbox_name, &paths)? };
+    let paths = if paths.is_empty() { paths } else { ask_to_copy(sandbox_name, &paths)? };
     if paths.is_empty() {
         respond(stream, "200 OK", "application/x-tar", b"");
         return Ok(());
@@ -147,7 +147,7 @@ fn absolute_paths_in(prompt: &str) -> Vec<String> {
 
 /// Ask on the Mac which of `paths` to copy, none chosen at first. Denied, unanswered within
 /// `DIALOG_TIMEOUT_SECONDS` or failed: none.
-fn ask_user_which_paths(sandbox_name: &str, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+fn ask_to_copy(sandbox_name: &str, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let items: Vec<String> = paths.iter().map(|path| quote_for_applescript(&path.display().to_string())).collect();
     let prompt = format!("Sandbox {sandbox_name} asks for these files from this Mac. Choose the ones to copy into it:");
     // One chosen path per line: a path can contain the `, ` AppleScript joins a list with.
