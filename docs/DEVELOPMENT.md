@@ -16,35 +16,107 @@
 - `scripts/build.sh [--release]`: `cargo build`, then sign — for running the binary directly
 - plain `cargo build` leaves it unsigned
 
-## Daemon
+## Code
 
-### Overview
+- `main.rs`: parses arguments (`command.rs`), dispatches
+- `sandbox/`: everything about a sandbox; independent of the daemon
+    - `sandbox_process.rs`: `run`, `inspect`, `update`, `ls`, `stop`, `rm`, `prune`, as the CLI runs them
+    - `setup.rs`: creating a sandbox, recreating its container, its settings and scripts for a run; the host's side in the container comes in as `HostServices`
+    - `registry.rs`: `registry/<name>.json`, one per sandbox; `lock.rs`: one operation at a time per sandbox
+    - `container.rs`: Apple's `container` CLI (states, inspect, network name, running it)
+    - `mirror.rs`: read-only settings mirror
+- `file_lock.rs`: the file lock the registry and sandbox locks use
+- `daemon/`: the daemon; holds the egress proxy (with each sandbox's route) and which sandboxes run, passed as values to what uses them
+    - `mod.rs`: `DaemonRequest` / `DaemonResponse`, re-exports
+    - `daemon_process.rs`: the daemon process, both ends: start / stop / status, each command's connection (`connect_to_daemon`, `open_session`, `close_session`), and the process (`run`: connections, requests composed from `sandbox::setup`, the proxy and which sandboxes run, idle exit)
+    - `launchd.rs`: everything launchd (plist, registration, `launchctl`, `launch_activate_socket`)
+    - `port_relays.rs`: published ports
+- `daemon/host_listeners/`: what sandboxes ask of the Mac; each feature owns its listener, its port and its container side (helpers in `bin/`, environment, `start.sh` lines)
+    - `open_url.rs`: open-url and login callback forwarding
+    - `clipboard.rs`: the Mac's clipboard
+    - `file_requests.rs` (+ `file_request_hook.py`): files a prompt names
+    - `agent_exits.rs`: the agent's exit, reported by `start.sh`
+    - `http.rs`: the minimal HTTP they all speak
+- `egress/`: the proxy, its CA, the network policy, `ServiceAuth`, the Keychain
+- `agent/`: the agents a sandbox can run (`claude.rs`)
+- `paths.rs`: the app's files; `shell.rs`: writing shell scripts
+- visibility
+    - `pub`: used by the binary (`main.rs`, `command.rs`), or in the signature of something `pub`
+    - `pub(crate)`: used by other modules of the library, not the binary
+    - `pub(super)`: used only by the parent module
+    - nothing: everything else
 
-- one daemon per machine, like sbx (`sbx daemon start`); holds everything below
-    - a launchd job (`itsuki.enjoy.container-sandbox`), started on demand by socket activation
-    - unlike sbx: exits 2s after it's idle (no connection, no sandbox container running)
-    - same binary: `container-sandbox daemon`
-    - CLI ↔ daemon: Unix socket `daemon.sock`, owned by launchd; one connection per CLI command
-    - owns: proxy, open-url, sandbox containers and networks, registry, Keychain writes
-- sandboxes persist: see [Persistent Sandboxes](#persistent-sandboxes)
-- one `--internal` network per sandbox: `container-sandbox-<id>`
-- files: `~/Library/Application Support/container-sandbox/`
-    - `daemon.sock`, `daemon.log`
-    - `registry/<name>.json`: one per sandbox `{name, container_id, agent, created, session_id, workspace, read_only, config_home, ports, volumes, remove_after_run}`; `name` is what `--name` sets, `container_id` its container's (a uuid)
-    - `sandboxes/<id>/`: mounted into that sandbox's container at `/mnt/container-sandbox` (`ca.pem`, `bin/xdg-open`, `start.sh`)
-        - one per sandbox: a sandbox can't read another's `start.sh` (its task)
-- `~/Library/LaunchAgents/itsuki.enjoy.container-sandbox.plist`: the job
+## CLI
 
-### Lifecycle
+- clap subcommands; `daemon` is hidden (started by the CLI)
+- all in `sandbox/sandbox_process.rs`; `main.rs` only parses and dispatches
+- tested: `ls` / `prune` / agent mismatch refused
 
-- launchd job, registered by the CLI on first use
-    - plist: `ProgramArguments` (this binary, `daemon run`), `Sockets` → `Listeners` → `SockPathName` = `daemon.sock` (mode 600), `PATH` (for `container`), stdout / stderr → `daemon.log`
-    - no `RunAtLoad` / `KeepAlive`: on demand only
-    - `launchctl bootstrap gui/<uid> <plist>`
-    - registered as another binary (another build path) → `bootout`, then register this one; otherwise its daemon would answer this CLI
-    - reason for launchd: it owns the process (no terminal, no parent) and the socket (start on demand, nothing lost while the daemon exits)
-    - starting from the CLI and launchd are independent: the CLI only registers; launchd starts
-- each command: `connect_to_daemon()` → `open_session(connection, request)` … `close_session(session)`
+### `run`
+
+- `run <agent> [--name <name>] [--detach <task> [--notify]] [--ro] [-n <policy>]`: create if missing, then start it attached, or detached with `--detach`
+    - `<agent>`: `agent::get` name (`claude`, …), like `sbx run claude`
+    - no `--name` → uuid
+    - `--name` has no short form: `-n` is `--network`
+    - agent is fixed at create, kept in the registry
+    - existing sandbox: `<agent>` must match the registry, otherwise refused
+    - reason: the container's image and its credential placeholders belong to that agent
+- `--ro`: see [Workspace](#workspace); `-v`: [Volumes](#volumes); `-p`: [Ports](#ports); `-n`: [Network policy](#network-policy)
+- `--ro`, `-p`, `-v`, `-n`: count only when `run` creates the sandbox, like `container create`'s options
+    - stored in the registry; every later start (and a recreated container) uses them
+    - a later `run` giving others: a warning per option, and the sandbox's own are used (`update` changes them)
+    - the agent and the workspace stay errors: they decide which sandbox it is, not how it's set up
+    - `run` prints the sandbox's configuration before its container starts (workspace and access, ports, volumes, network); `ls` shows ports, volumes and network, to decide between reusing one and creating one
+    - tested: created with a port and a volume; a later run with other `-p`, `-v`, `--ro` → three warnings, the stored ones used; a run with none → the stored ones
+- `--detach`: see [Detached run](#detached-run); `--notify`: see [Agent exits](#agent-exits-agent_exitsrs)
+- `--rm`: remove the sandbox when this run's agent exits by itself (its task ends, or you quit it); a `stop` asked for keeps it
+    - in the registry for the whole run: `ls`, `stop`, `rm` see it; the mark (`remove_after_run`) is stored there too, so a restarted daemon still knows
+    - removed by the daemon on the agent's exit report (after the `--notify` notification, if any), as `rm --force` does: attached or detached, even if the terminal was closed
+    - per run, like `--notify`: a later run without `--rm` clears it
+    - tested: detached → in the registry while it ran, removed after; attached then `stop` → kept; attached, the agent ended inside → removed
+- API key or OAuth: resolved from this shell's environment, see [API key vs OAuth](#api-key-vs-oauth)
+- config home: resolved from this shell's environment, see [Config home](#config-home-and-global-settings)
+
+### `inspect`
+
+- `inspect <name>`: the sandbox's configuration, the same block `run` prints before starting it; no daemon
+
+### `update`
+
+- `update <name> [-a ro|rw] [-v …] [-p …] [-n <policy>] [-f]`: change those settings; each replaces the sandbox's own as a whole, what isn't given is kept
+    - `-a` / `--access ro|rw`: one option with a value, not `--ro` / `--rw`; `run` keeps `--ro` (read-write unless asked)
+    - `-v none` / `-p none`: no volumes / ports; alone (with other values: refused); unambiguous, a volume or port mapping always has a `:`
+    - the only way to change them: `run` keeps behaving the same (they count when it creates the sandbox)
+    - the workspace's access and the volumes are built into the container: changing them rebuilds it now (a note says what's lost: what was installed in it, `~/.claude.json`)
+        - a new container is created before the old one is removed: a failure leaves the sandbox as it was
+    - ports, network policy: no rebuild; the next start reads them
+    - a running sandbox: refused (stop it first, or `--force`, which stops it); not deferred to the next run: errors show where you made the change, not on a later (maybe detached) run, and nothing is pending
+    - through the daemon: rebuilding needs the host listeners' side of the container
+    - tested: refused while running; `--force` with ports only → same container, its files kept; a refused volume target → unchanged; `--ro` + `-v` → rebuilt (new container, old removed, files gone), the next run read-only with the volume
+
+### `ls`
+
+- every sandbox, running or stopped: name (what `--name` sets), agent, status, session (resumed by its next `run`), created, access (`rw` / `ro`), ports, volumes, network, workspace
+- no daemon: reads the registry and `container ls` itself; doesn't start the daemon
+
+### `stop`, `rm`, `prune`
+
+- `stop <name>`: stop the container, keep it
+- `rm <name>…` / `rm --all`: remove container, network, Keychain entries, folders, registry entry (same as `sbx rm`)
+    - one code path: `rm(names, force)`; `--all` only supplies every sandbox's name
+    - keeps the images, like `container rm`: the next `run` doesn't download them again; `prune` deletes them
+    - the container before its network: `container network delete` refuses while a container refers to it
+- `prune`: `rm` of every sandbox that isn't running (a sandbox started meanwhile fails it, like `rm`), then the agents' images no container uses any more
+    - the images we ever use are known: each agent's (`AgentProvider::image`), so no need to collect them from the removed containers
+    - "in use" checked first, by any container, ours or not: `container image rm` deletes an image a container still uses (tested: no refusal, the container keeps working, the image leaves the list)
+    - not `container image prune`: that deletes every unused image on the Mac
+    - tested: `rm` kept the image; `prune` with a sandbox running kept it; `prune` after stopping that one deleted it
+- the daemon isn't started for them
+    - if it runs, `stop` / `rm` / `prune` first tell it to forget the sandbox (`DaemonRequest::Forget`: its proxy route and running entry, so a stop asked for doesn't notify)
+    - not running, it holds nothing of a sandbox
+
+### `daemon`
+
 - `daemon start` / `stop` / `status` / `logs` / `run`, like `sbx daemon`
     - `start`: set up the job if needed, start now (`launchctl kickstart`); it still exits when idle
     - `stop`: stops the running sandboxes first, then the daemon (`launchctl kill SIGTERM`)
@@ -54,98 +126,121 @@
         - running: from `container ls`, nothing kept in the registry
     - `status`: running (pid) / stopped, socket, log
     - `run`: the daemon in this process; what the job runs
+
+## Registry
+
+- the only record of sandboxes that exist but aren't running
+- `registry/<name>.json`: one file per sandbox `{name, container_id, agent, created, session_id, workspace, read_only, config_home, ports, volumes, network, remove_after_run}`; `name` is what `--name` sets, `container_id` its container's (a uuid)
+    - not in the sandbox's own folder: that one is mounted into its container, which must not edit its own entry (say, add a volume the next rebuild would mount)
+    - no lock of its own: an entry is written only under its sandbox's lock, and sandboxes never share a file
+        - with one file for all, two processes changing different sandboxes could each read, change and write back, losing one change; that needed a registry lock
+    - written atomically (aside, then renamed over): the CLI reads it too
+    - no image: never read; the container knows its own
+    - `session_id`: the sandbox's last session, for `--resume`
+- changed by the daemon (`run`, `update`) and the CLI (`rm`, `prune`); `registry` owns the files: nothing else reads or writes them
+    - the registry doesn't query `container`: `ls` combines the two (`sandbox::sandbox_process`)
+- sandbox names: letters, digits, `.`, `_`, `-`, not starting with `.`, at most 100
+    - reason: a name is part of paths (its entry, folders, lock): `../x` or `a/b` would reach outside the app folder
+    - checked wherever a name becomes a path (the registry, the lock)
+- name vs container id: separate; the name is the user's, the container id a uuid
+    - reason: the container can be recreated, and its id can be taken by something else
+- one operation at a time per sandbox: `sandbox::lock` (`locks/<name>.lock`), held around changing its container, network and folders
+    - taken by `run` (the daemon's prepare), `stop`, `rm`, `prune` (per sandbox), `daemon stop`'s stops
+    - reason: e.g. `rm api` while `run api` recreates its container would leave the registry pointing at a container that was just deleted, or the reverse
+    - per sandbox: operations on different sandboxes don't wait for each other
+    - outside the sandbox's folders, since `rm` deletes those
+    - `rm` / `prune` delete it, still holding it; so is a new sandbox's whose creation failed
+        - a lock is on the file, not the path: a waiter would end up holding a nameless file while a newcomer locks a new one at the path
+        - so `lock` checks, once it holds the lock, that the path still is the file it locked (inode); if not, it locks again
+        - tested: holder deletes it while another waits → the waiter relocks the new file, and a third waits for it (fails without the check)
+- file locks: exclusive `flock`, across processes and across threads of one (`file_lock.rs`); replaces the daemon's in-process operation mutex
+
+## launchd
+
+- one daemon per machine, like sbx (`sbx daemon start`): a launchd job (`itsuki.enjoy.container-sandbox`), started on demand by socket activation
+- registered by the CLI on first use: `~/Library/LaunchAgents/itsuki.enjoy.container-sandbox.plist`
+    - plist: `ProgramArguments` (this binary, `daemon run`), `Sockets` → `Listeners` → `SockPathName` = `daemon.sock` (mode 600), `PATH` (for `container`), stdout / stderr → `daemon.log`
+    - no `RunAtLoad` / `KeepAlive`: on demand only
+    - `launchctl bootstrap gui/<uid> <plist>`
+    - registered as another binary (another build path) → `bootout`, then register this one; otherwise its daemon would answer this CLI
+    - reason for launchd: it owns the process (no terminal, no parent) and the socket (start on demand, nothing lost while the daemon exits)
+    - starting from the CLI and launchd are independent: the CLI only registers; launchd starts
 - start: the first connection to `daemon.sock` makes launchd start the daemon
     - the daemon takes the listening socket from launchd: `launch_activate_socket("Listeners")`
     - one instance at a time: launchd's
-- running: a connection stays open until its CLI is done (an attached run: until the agent exits)
-- stop: the daemon decides, in its accept loop
-    - idle = no open connection and no sandbox running (followed, not polled: see [Daemon lifecycle](#daemon-lifecycle))
-    - idle for 2s (`IDLE_EXIT`): exits
-    - a connection arriving meanwhile waits in launchd's socket; launchd starts a new instance for it
-    - the 2s: a relaunch reuses the daemon; a daemon that never gets a request ends
-- start / crash recovery
-    - registry entries whose container is gone are dropped (network, Keychain, files)
-    - every sandbox gets this daemon's CA (`sandboxes/<id>/ca.pem`); its proxy route when it's run
-    - no Keychain reads at start: a denied read must not stop the daemon (tested: it did)
-    - a sandbox still running from a dead daemon read the old CA at start → relaunch it
-- update: a rebuilt binary at the same path is used from the next daemon start; a running daemon keeps its code until idle
+- a connection arriving while the daemon exits waits in launchd's socket; launchd starts a new instance for it
+- tested: first connection starts the daemon (parent launchd), idle exit (exit code 0), next connection starts a new run; a sandbox works through it
 - attention: macOS privacy protection (TCC)
     - a binary in a protected folder (`~/Desktop`, `~/Documents`, `~/Downloads`) started by launchd waits for permission (tested: stuck in `open()` of its own binary until allowed)
     - from a terminal it inherits the terminal's access; from launchd it doesn't
     - dev builds only: an install (`/opt/homebrew/bin`, `/usr/local/bin`) isn't protected
-- code
-    - `main.rs`: parses arguments, dispatches
-    - `sandbox/`: everything about a sandbox; independent of the daemon
-        - `sandbox_process.rs`: `run`, `ls`, `stop`, `rm`, `prune`, as the CLI runs them
-        - `setup.rs`: creating a sandbox, recreating its container, its settings and scripts for a run; the host's side in the container comes in as `HostServices`
-        - `registry.rs`: `registry/<name>.json`, one per sandbox; `lock.rs`: one operation at a time per sandbox
-        - `container.rs`: Apple's `container` CLI (states, inspect, network name, running it)
-        - `mirror.rs`: read-only settings mirror
-    - `file_lock.rs`: the file lock the registry and sandbox locks use
-    - `daemon/`: the daemon; holds the egress proxy (with each sandbox's route) and which sandboxes run, passed as values to what uses them
-        - `mod.rs`: `DaemonRequest` / `DaemonResponse`, re-exports
-        - `daemon_process.rs`: the daemon process, both ends: start / stop / status, each command's connection (`connect_to_daemon`, `open_session`, `close_session`), and the process (`run`: connections, requests composed from `sandbox::setup`, the proxy and the running set, idle exit)
-        - `launchd.rs`: everything launchd (plist, registration, `launchctl`, `launch_activate_socket`)
-    - `daemon/host_listeners/`: what sandboxes ask of the Mac; each feature owns its listener, its port and its container side (helpers in `bin/`, environment, `start.sh` lines)
-        - `open_url.rs`: open-url and login callback forwarding
-        - `clipboard.rs`: the Mac's clipboard
-        - `file_requests.rs` (+ `file_request_hook.py`): files a prompt names
-        - `http.rs`: the minimal HTTP they all speak
-- visibility
-    - `pub`: used by the binary (`main.rs`, `command.rs`), or in the signature of something `pub`
-    - `pub(crate)`: used by other modules of the library, not the binary
-    - `pub(super)`: used only by the parent module
-    - nothing: everything else
 
-### Network
+## Daemon
 
-- `--internal`: container reaches only the Mac
-    - no internet, no DNS → all traffic must go through the proxy (enforced, not advisory)
-- proxy: `0.0.0.0:3128`, open-url: `0.0.0.0:3129`, both only accept registered sandbox subnets
-    - reason for `0.0.0.0`: the gateway IP only exists while a container is attached
-- sandbox ↔ sandbox
-    - different networks: blocked (tested)
-    - same network: reachable (tested)
-- `--cap-drop NET_RAW`
-    - can't change its address anyway (no `NET_ADMIN`, tested)
-    - raw sockets could still send single packets with a fake source; dropping removes that
-    - cost: `ping`, which can't reach anything on an internal network anyway
+### Overview
 
-### Tested
-
-| | result |
-|---|---|
-| `network create --internal` without `--subnet` | free subnet picked (`192.168.128.0/24`) |
-| gateway IP before a container attaches | doesn't exist |
-| internal → host gateway | reachable |
-| internal → internet / DNS | blocked |
-| internal → another network's gateway / container | blocked |
-| internal → same network's container | reachable |
-| internal → Mac's LAN IP | **reachable** |
-| `sudo ip addr add` / `del` in the container | refused |
-| full flow (daemon, network, proxy, key mode, open-url rejects `file://`, teardown) | works |
-| CLI 1 starts daemon, CLI 2 joins, CLI 1 exits | daemon stays for CLI 2 (self-started daemon; not rerun under launchd) |
-| relaunch 0.5s after the last session | same daemon reused |
-| reopen right around the idle exit (1.9s – 2.2s, 7 times) | 7/7 ok (self-started daemon; not rerun under launchd) |
-| two CLIs start at once, no daemon | both ok, one daemon (self-started daemon; not rerun under launchd) |
-| idle 2s after the last session | daemon exits |
-| launchd: first connection starts the daemon (parent launchd), idle exit (exit code 0), next connection starts a new run; a sandbox works through it | ok |
-| `run --detach`: a task, container stops when done | ok; daemon stays while it runs |
-| `ls` / `prune` / agent mismatch refused | ok |
-| `container rm` by hand → `ls` shows it stopped; next `run` recreates the container, resumes the session | ok |
-| container id taken by another image's container → next `run` uses a new container id; the other container left alone | ok |
-| attach while detached task runs → asks; `n` leaves it | ok |
-| attach after the detached task → `claude --resume <session id>` attached | ok |
-| workspace: same-path mount, working directory, `--ro`, refused from another directory / other `--ro` | ok |
-| global settings: read-only mirror live (rename-save, added folder, writes refused, follows the latest run), project folder read-write; sandbox session appears on the host | ok |
-
-- attention: the container reaches any Mac service bound to `0.0.0.0` via the LAN IP. Bind those to `127.0.0.1`.
+- same binary: `container-sandbox daemon`
+- CLI ↔ daemon: Unix socket `daemon.sock`, owned by launchd; one connection per CLI command
+    - each command: `connect_to_daemon()` → `open_session(connection, request)` … `close_session(session)`
+    - a connection stays open until its CLI is done (an attached run: until the agent exits)
+- owns: egress proxy, host listeners, sandbox containers and networks, registry, Keychain writes
+- tested: full flow (daemon, network, proxy, key mode, open-url rejects `file://`, teardown) works
 - macOS Local Network privacy: the daemon talks over the container bridge (a local network), so macOS may ask once to allow it. Not seen in tests.
     - sbx never asks: its daemon only listens on `127.0.0.1`; sandboxes reach it through its own VM networking (Unix sockets / vsock), not a bridge
 
-### Egress (`src/egress/`)
+### Running sandboxes
 
-#### Traits
+- which sandboxes are running: kept in the daemon's memory, followed, not polled
+    - added: when the daemon prepares a start
+    - removed: when `start.sh` reports the agent's exit (see [Agent exits](#agent-exits-agent_exitsrs)), or when the daemon stops it
+    - why not `container ls` on a timer: `container` has no events or `wait`; being told is exact and costs nothing while idle
+    - why not the CLI session for attached runs: a closed terminal kills the CLI, not the container; `start.sh` knows when the agent really ends
+    - read from `container ls` once, at daemon start: sandboxes already running keep the new daemon up
+- a run that ends without reporting (`container kill`, a crash): still counted as running, so the daemon stays up; `daemon stop` ends it
+
+### When the daemon exits
+
+- unlike sbx: exits 2s after it's idle (`IDLE_EXIT`)
+- idle = no open connection and no sandbox running (see [Running sandboxes](#running-sandboxes)); decided in its accept loop
+    - the 2s: a relaunch reuses the daemon; a daemon that never gets a request ends
+- stays up while any sandbox is running, attached or detached
+    - reason: a detached sandbox still needs the proxy with no CLI connected
+- tested
+    - up while a detached run works, exits on its own after its agent's exit is reported; the same for an attached run stopped with `stop`
+    - CLI 1 starts daemon, CLI 2 joins, CLI 1 exits → daemon stays for CLI 2 (self-started daemon; not rerun under launchd)
+    - relaunch 0.5s after the last session → same daemon reused
+    - reopen right around the idle exit (1.9s – 2.2s, 7 times) → 7/7 ok (self-started daemon; not rerun under launchd)
+    - two CLIs start at once, no daemon → both ok, one daemon (self-started daemon; not rerun under launchd)
+    - idle 2s after the last session → daemon exits
+
+### Start and crash recovery
+
+- registry entries whose container is gone are dropped (network, Keychain, files)
+- every sandbox gets this daemon's CA (`sandboxes/<name>/ca.pem`); its proxy route when it's run
+    - routes for sandboxes already running (detached)
+    - a sandbox still running from a dead daemon read the old CA at start → relaunch it
+- no Keychain reads at start: a denied read must not stop the daemon (tested: it did)
+- a container started directly with `container start` has no proxy route: run sandboxes through the CLI
+- update: a rebuilt binary at the same path is used from the next daemon start; a running daemon keeps its code until idle
+
+### Egress proxy (`src/egress/`)
+
+- `0.0.0.0:3128`, only accepts registered sandbox subnets
+    - reason for `0.0.0.0`: the gateway IP only exists while a container is attached (tested: doesn't exist before)
+- per connection: source IP → sandbox (by subnet) → its auths
+    - unknown source: dropped
+- per CONNECT / plain request: the sandbox's [network policy](#network-policy); refused → `403`
+- CONNECT `host:443` + `host` in an auth's `intercepted_hosts` → terminate TLS, run that auth's hooks
+- other CONNECT → tunnel untouched
+- plain `http://` → forwarded untouched (credentials only travel over TLS)
+- one CA per daemon run, private key never leaves memory
+    - `sandboxes/<name>/ca.pem` is rewritten; the agent reads it at each `start` (`NODE_EXTRA_CA_CERTS`)
+    - an agent still running when the daemon restarts keeps the old CA → relaunch the agent
+- TLS: `aws-lc-rs` (rustls deprecates `ring`: no post-quantum key exchange)
+    - cost: ~1.5 MB, C compiler at build time
+- streaming bodies pass through; a hook reads a body only where it must (token endpoint)
+
+#### Credential isolation
 
 ```rust
 /// A service whose credential the proxy injects. Holds its own credential in memory.
@@ -178,19 +273,49 @@ enum Credential {
 - why a trait, not a config table: provider differences stay in their own code
 - why `intercepted_hosts`: once passed through, the proxy never sees a request
     - a list, not a check: a network policy listing one of them (`*.anthropic.com` too) is refused
+- credentials: held in memory by each auth
+    - Keychain only between launches
+        - service `container-sandbox`, account `<sandbox name>/<service>`
+        - read once when a sandbox is added (if the auth has no credential)
+        - written when a login or refresh issues new tokens
+        - `rm` deletes them
+    - one entry per sandbox + service: sandboxes never share a refresh token
+    - `api_key: Some` → key mode, key in memory only, never in Keychain
+    - `api_key: None` → OAuth; none stored yet → `/login` in the container, captured by the proxy
 
-#### Proxy
+`Claude` (`src/agent/claude.rs`: the agent and its `ServiceAuth`; `egress` stays generic):
 
-- per connection: source IP → sandbox (by subnet) → its auths
-    - unknown source: dropped
-- per CONNECT / plain request: the sandbox's network policy (below); refused → `403`
-- CONNECT `host:443` + `host` in an auth's `intercepted_hosts` → terminate TLS, run that auth's hooks
-- other CONNECT → tunnel untouched
-- plain `http://` → forwarded untouched (credentials only travel over TLS)
-- one CA per daemon run, private key never leaves memory
-- TLS: `aws-lc-rs` (rustls deprecates `ring`: no post-quantum key exchange)
-    - cost: ~1.5 MB, C compiler at build time
-- streaming bodies pass through; a hook reads a body only where it must (token endpoint)
+| hook | host / path | credential | action |
+|---|---|---|---|
+| `intercepted_hosts` | `api.anthropic.com`, `mcp-proxy.anthropic.com`, `platform.claude.com` | — | — |
+| `on_request` | API hosts | `ApiKey` | set `x-api-key` |
+| `on_request` | API hosts | `OAuth` | `Authorization: Bearer` placeholder → real |
+| `on_request` | `platform.claude.com/v1/oauth/token` | any | `accept-encoding: identity` |
+| `on_request` | token endpoint (refresh) | `OAuth` | body: placeholder refresh token → real (string replace: JSON or form) |
+| `on_response` | token endpoint | — | tokens → placeholders, keep `expires_in`; saved to Keychain before Claude sees it |
+| `startup_script` | — | `ApiKey` | `export ANTHROPIC_API_KEY=sk-ant-api03-proxy-managed` (Claude asks once to use it, like on the host) |
+| `startup_script` | — | `OAuth` | `~/.claude/.credentials.json`: placeholders, real `expiresAt` (ms), `scopes` |
+| `startup_script` | — | none | nothing → `/login` |
+
+- placeholders: `sk-ant-oat01-proxy-managed`, `sk-ant-ort01-proxy-managed`
+- written by the startup script, not mounted: a mounted file can't be replaced by rename (`Device or resource busy`)
+
+##### API key vs OAuth
+
+- same experience as running `claude` on the host
+- resolved from the CLI's environment on each `run`
+    - `ANTHROPIC_API_KEY` set → real key to the daemon (memory only, never Keychain); container gets `ANTHROPIC_API_KEY=<placeholder>`
+    - not set → OAuth from Keychain, or `/login`
+    - exported by `start.sh`, written fresh for each run
+- interactive, not `-p`: Claude asks once whether to use the detected key
+    - approve → key mode; proxy swaps the placeholder `x-api-key` for the real key
+    - decline → OAuth: `/login` → token endpoint → `on_response` issues `OAuth` → the auth switches from `ApiKey` to `OAuth`
+    - the choice is remembered in the container's `~/.claude.json` → asked once per sandbox
+- `Credential` is one-or-the-other: a decline replaces `ApiKey` with the issued `OAuth`
+- an OAuth login kept in Keychain isn't used while the shell has a key; declining asks for `/login` again
+    - same as the host: `/login` always opens the browser, even with an active credential
+- Claude's own order, for reference: `ANTHROPIC_AUTH_TOKEN` > `ANTHROPIC_API_KEY` > `apiKeyHelper` > … > `/login` OAuth
+- not `settings.json` `apiKeyHelper`: it skips the approval prompt and outranks OAuth, so it's not the host experience
 
 #### Network policy
 
@@ -217,44 +342,42 @@ enum Credential {
 - like ports: fixed when `run` creates the sandbox (a later `run` with another: a warning), changed by `update -n`, read when a run starts (its proxy route)
 - tested: `allow:example.com:else-deny` → `example.com` 200, `github.com` HTTPS refused at CONNECT, HTTP 403, `api.anthropic.com` intercepted; `deny:api.anthropic.com:else-allow` refused at create; `update` refused while running, `--force` changed it; `ask:example.com:else-allow` → a dialog, Allow → 200
 
-#### Credentials
+### Host listeners (`src/daemon/host_listeners/`)
 
-- held in memory by each auth
-- Keychain only between launches
-    - service `container-sandbox`, account `<sandbox id>/<service>`
-    - read once when a sandbox is added (if the auth has no credential)
-    - written when a login or refresh issues new tokens
-- one entry per sandbox + service: sandboxes never share a refresh token
-- `api_key: Some` → key mode, key in memory only, never in Keychain
-- `api_key: None` → OAuth; none stored yet → `/login` in the container, captured by the proxy
+- what a sandbox asks of the Mac, outside the agent's internet traffic (that goes through the egress proxy)
+    - the container reaches only the Mac (`--internal`): every service the sandbox gets from the Mac is one of these listeners
 
-`Claude` (`src/agent/claude.rs`: the agent and its `ServiceAuth`; `egress` stays generic):
-
-| hook | host / path | credential | action |
+| listener | port | the sandbox asks | container side |
 |---|---|---|---|
-| `intercepted_hosts` | `api.anthropic.com`, `mcp-proxy.anthropic.com`, `platform.claude.com` | — | — |
-| `on_request` | API hosts | `ApiKey` | set `x-api-key` |
-| `on_request` | API hosts | `OAuth` | `Authorization: Bearer` placeholder → real |
-| `on_request` | `platform.claude.com/v1/oauth/token` | any | `accept-encoding: identity` |
-| `on_request` | token endpoint (refresh) | `OAuth` | body: placeholder refresh token → real (string replace: JSON or form) |
-| `on_response` | token endpoint | — | tokens → placeholders, keep `expires_in`; saved to Keychain before Claude sees it |
-| `startup_script` | — | `ApiKey` | `export ANTHROPIC_API_KEY=sk-ant-api03-proxy-managed` (Claude asks once to use it, like on the host) |
-| `startup_script` | — | `OAuth` | `~/.claude/.credentials.json`: placeholders, real `expiresAt` (ms), `scopes` |
-| `startup_script` | — | none | nothing → `/login` |
+| open-url | 3129 | open a URL in the Mac's browser; a login's callback forwarded back | `xdg-open`, `BROWSER` |
+| clipboard | 3130 | the Mac clipboard's image; copy text to it | `xclip`, `wl-paste`, `wl-copy`; `clipboard-bridge` |
+| file requests | 3131 | files from the Mac a prompt names, after a dialog | `file-request-hook` (prompt hook) |
+| agent exits | 3132 | report the agent's exit code | `start.sh` |
 
-- placeholders: `sk-ant-oat01-proxy-managed`, `sk-ant-ort01-proxy-managed`
-- written by the startup script, not mounted: a mounted file can't be replaced by rename (`Device or resource busy`)
+- the daemon starts them all, each on its own thread (`host_listeners::start`)
+- each on `0.0.0.0:<port>`: the gateway IP only exists while a container is attached (like the proxy)
+- who's asking: the connection's source IP → its sandbox, by subnet (`Egress::sandbox_of`, the proxy's routes)
+    - unknown source: dropped; so only sandboxes the daemon runs are answered, each knowing which sandbox asked
+- the container reaches them at its gateway (`http://<gateway>:<port>`), not through the proxy
+- each feature owns its whole path: its listener and port, and its container side, given to `sandbox::setup` as `HostServices`
+    - `write_helpers`: its helpers in `sandboxes/<name>/bin/` (first on the agent's `PATH`)
+    - `container_env`: its environment, set at `container create` (open-url's `BROWSER`)
+    - `start_script_lines`: its `start.sh` lines, run before the agent at every start (the clipboard bridge, the file-request hook, the exit report)
+    - `run_agent_lines`: the end of `start.sh`, running the agent and reporting its exit (agent exits)
+    - why: adding a feature touches one file, and `sandbox` doesn't depend on the daemon
+- `http.rs`: the minimal HTTP they all speak; a request refused past its size limit or 5 s
+- their dialogs on the Mac (`osascript`): the file request's, and the [network policy](#network-policy)'s `ask` for the proxy (`ask_to_connect`)
+    - unanswered for 60 s: closed, as Deny
 
-### Open URL (`src/daemon/host_listeners/open_url.rs`)
+#### Open URL (`open_url.rs`)
 
 - rules from sbx's `open-url@1` spec
 - container side
-    - `xdg-open` on `PATH` + `BROWSER` → same helper (`sandboxes/<id>/bin/xdg-open`)
+    - `xdg-open` on `PATH` + `BROWSER` → same helper (`sandboxes/<name>/bin/xdg-open`)
     - exactly one URL argument
     - POSTs to `http://<gateway>:3129` (bypasses the proxy), exit 0 only if accepted
     - fails → prints the URL, exit 1
-- daemon side
-    - only registered sandbox subnets
+- daemon side: `0.0.0.0:3129`
     - only absolute `http` / `https` with a host
     - rejects: other schemes, file paths, credentials in the URL, whitespace, control characters, backslashes
     - fixed opener: `/usr/bin/open <url>`, one argument, can't be an option (starts with `http`)
@@ -272,7 +395,7 @@ enum Credential {
     - sbx doesn't do this (its spec: callbacks not forwarded); no paste-code needed here
     - tested: Mac `127.0.0.1:8765` → server on the container's loopback, through the daemon
 
-### Clipboard (`src/daemon/host_listeners/clipboard.rs`)
+#### Clipboard (`clipboard.rs`)
 
 - text paste needs nothing: the terminal types it into the session
 - what doesn't cross by itself: a program reading or writing the clipboard directly
@@ -286,7 +409,7 @@ enum Credential {
 - container, also: Docker's `clipboard-bridge` (github.com/docker/clipboardbridge, MIT; shipped in `sbx/claude`), for agents that read the clipboard natively over Wayland (`arboard`)
     - listens on the sandbox's Wayland socket (`wlr-data-control`), answers the agent's paste, fetches the image from the host
     - `start.sh` sets `WAYLAND_DISPLAY=wayland-0`, `XDG_RUNTIME_DIR=/tmp/xdg-runtime` (for the bridge and the agent), points the bridge at the daemon, starts it if the image has it
-- daemon: `0.0.0.0:3130`, registered sandbox subnets only
+- daemon: `0.0.0.0:3130`
     - `POST /_sbx/clipboard` `{"type":"image/png"}` → the Mac clipboard's PNG (`osascript`: `the clipboard as «class PNGf»`); empty = no image
     - `POST /_sbx/clipboard-write` `{"text":…}`, or the text as `text/plain` (from the helpers) → `pbcopy`
     - same endpoints as sbx's proxy, so the bridge works unchanged
@@ -294,18 +417,20 @@ enum Credential {
 - Claude's own `/copy` uses OSC 52 (the terminal sets the clipboard): works without the bridge in terminals that support it (iTerm2, Ghostty, kitty, WezTerm)
 - attention: a sandbox can read the clipboard's image whenever it asks, not only on Ctrl+V (same as sbx)
 - tested: bridge runs, socket created, the agent sees it, image read answers (empty: no image on the clipboard)
-- dragged files: see [Dropped files](#dropped-files-srcdaemonhost_listenersfile_requestsrs)
+- dragged files: see [File requests](#file-requests-file_requestsrs)
 
-### Dropped files (`src/daemon/host_listeners/file_requests.rs`)
+#### File requests (`file_requests.rs`)
 
 - a file dragged into the terminal only types its path; outside the workspace that path doesn't exist in the container
 - Claude reads a dropped path itself (no tool to stand in for, unlike `xclip`)
 - a `UserPromptSubmit` hook, attached runs only (detached runs have no prompts to drop into)
     - registered inline: `claude --settings '{"hooks":{"UserPromptSubmit":…}}'`, on top of the user's settings (theirs are a read-only mirror)
     - `bin/file-request-hook`: sends the hook event (`{"prompt": …}`) to the daemon unchanged, unpacks the response at `/` (`sudo tar -x`); always exits 0, never blocks a prompt
-- daemon: `0.0.0.0:3131`, registered sandbox subnets only, one request at a time
+- daemon: `0.0.0.0:3131`, one request at a time
     - absolute paths in the prompt, as terminals type dropped files (`/a/b`, `/a/my\ file`, `'/a/b c'`, `"/a/b c"`); with trailing prose punctuation, whichever spelling exists
     - kept: paths that exist on the Mac, outside the workspace
+        - a file dropped from inside a `-v` mount at the same path exists in the container: no dialog (paths compared as real paths: `/tmp` is `/private/tmp`)
+        - a mount at another target: a file dropped from it is copied, after a dialog, as from anywhere else
     - asks on the Mac every time: a dialog listing them (`choose from list`), you choose which to copy, none chosen at first; Deny copies none
         - one dialog per prompt with a choice per path, not a dialog per path: five paths would take up to 5 × 60 s, past the hook's 120 s
         - `choose from list` can't close itself: the daemon kills it after 60 s, none copied
@@ -314,7 +439,7 @@ enum Credential {
         - a path the container has of its own that also exists on the Mac (`/etc/hosts`) asks too: Deny
     - the chosen ones → a tar archive of them, a folder whole, up to 512 MiB; unpacked at the same paths in the container
         - mentioned again later: asked again, and the Mac's version of now replaces the earlier copy
-        - a copy, not a link: the container sees only what's mounted, and mounts are fixed at creation
+        - a copy: the container sees only what's mounted, and mounts are fixed at creation
 - security: anything in the container can call it, not only the hook; the dialog is the defence
     - an injected agent asking for `~/.ssh/…` shows a dialog you didn't expect → Deny
     - no denylist: there's no user configuration to edit one yet
@@ -322,187 +447,84 @@ enum Credential {
 - tested (choice per path): two files offered, one of them `b, c.txt` → only the one chosen came back, its name intact; unanswered → closed after 60 s, nothing copied
 - not tested: a real dropped file in a logged-in session
 
+#### Agent exits (`agent_exits.rs`)
 
-### Open questions
+- daemon: `0.0.0.0:3132`; `start.sh` reports the agent's exit code
+- the daemon then no longer counts the sandbox as running (see [Running sandboxes](#running-sandboxes))
+- `run --detach <task> --notify`: a macOS notification when that task ends by itself (finished / failed with its exit code)
+    - only with `--detach`: attached, you're at the terminal; `--notify` without `--detach` warns and is ignored
+    - a stop you ask for (`stop`, `rm`, `prune`, `daemon stop --force`, resume here) doesn't notify: the daemon forgets the sandbox (or turns the notification off) before it's stopped
+- `--rm`: the sandbox is removed on this report, see [`run`](#run)
 
-- agents talking to each other
-    - daemon-relayed messages (MCP server: `send_message` / `read_messages`): controlled, logged, networks stay isolated
-    - or: cooperating sandboxes share one network (direct, any protocol, exposes every service; attribution by container IP)
-- containers without `curl` can't use the open-url helper
-- containers without `bash` can't receive login callbacks
+### Settings sync
 
-## Persistent Sandboxes
+- the read-only mirror and the settings symlinks, every second: see [Config home and global settings](#config-home-and-global-settings)
 
-### Why persist
+### Preparing a run
 
-- unfinished work lives in the sandbox
-    - environment the agent built: dependencies, build outputs, databases, images built inside, services
-    - (sbx: unmerged git worktree changes, removed only by `sbx rm`)
-- the agent's memory of the task: conversation history, plans → `claude --resume` next day
-- running without a terminal: detached runs; the sandbox needs its own lifetime, not the CLI's
-- setup cost paid once: image unpack, first-run setup, installs
-- same reasons sbx keeps sandboxes (`sbx ls`: `my-sandbox  claude  ● running …  8h`; `stop` without removing; `rm` / `prune`)
+- before each `run`, the container is fetched directly (`container inspect <container id>`):
+    - no such container (`container rm` by hand) → created again from the registry; the session resumes (it lives on the Mac)
+        - lost: the container's own filesystem (things installed in it, files outside the workspace)
+        - `ls` meanwhile: `stopped`
+        - tested: `container rm` by hand → `ls` shows it stopped; next `run` recreates the container, resumes the session
+    - a container with the agent's image (`AgentProvider::image()` vs `configuration.image.reference`) → the sandbox's; started
+    - a container with another image → something else took the id: a new container id (uuid), recorded; the other container is left alone (tested)
+    - recreating fails → the sandbox stays as it was, recorded; only a half-created container is removed
+    - network gone → created again
+- a new sandbox whose creation fails: everything undone, nothing recorded
+- container stopped outside the CLI → status `stopped`; `run` starts it
+    - network gone, container still there: can't happen
+        - `container network delete` refuses while any container refers to it, stopped or running (tested)
+        - so `rm` deletes the container first, then the network
+- the daemon rewrites `sandboxes/<name>/start.sh` and `agent.sh`, then the CLI runs `container start -a -i <id>` (see [Container](#container))
 
-### Commands
+## Storage
 
-- clap subcommands; `daemon` is hidden (started by the CLI)
-- `run <agent> [--name <name>] [--detach <task> [--notify]] [--ro] [-n <policy>]`: create if missing, then start it attached, or detached with `--detach`
-    - `<agent>`: `agent::get` name (`claude`, …), like `sbx run claude`
-    - no `--name` → uuid
-    - `--name` has no short form: `-n` is `--network`
-    - agent is fixed at create, kept in the registry
-    - existing sandbox: `<agent>` must match the registry, otherwise refused
-    - reason: the container's image and its credential placeholders belong to that agent
-- `stop <name>`: stop the container, keep it
-- `rm <name>…` / `rm --all`: remove container, network, Keychain entries, folders, registry entry (same as `sbx rm`)
-    - one code path: `rm(names, force)`; `--all` only supplies every sandbox's name
-    - keeps the images, like `container rm`: the next `run` doesn't download them again; `prune` deletes them
-- `prune`: `rm` of every sandbox that isn't running (a sandbox started meanwhile fails it, like `rm`), then the agents' images no container uses any more
-    - the images we ever use are known: each agent's (`AgentProvider::image`), so no need to collect them from the removed containers
-    - "in use" checked first, by any container, ours or not: `container image rm` deletes an image a container still uses (tested: no refusal, the container keeps working, the image leaves the list)
-    - not `container image prune`: that deletes every unused image on the Mac
-    - tested: `rm` kept the image; `prune` with a sandbox running kept it; `prune` after stopping that one deleted it
-- `run -v HOST[:TARGET][:ro]` / `-v NAME:TARGET[:ro]` (`--volume`): the user's mounts, like `container create -v` / `docker run -v`
-    - a host file or folder, or a named volume (`container volume create`); `-v` infers which, like `container`'s (`--mount` would need a type, and refuses files)
-    - the target defaults to the host path: the same path in the container, like the workspace
-        - a file dropped from inside such a mount exists in the container: no dialog (paths compared as real paths: `/tmp` is `/private/tmp`)
-        - a mount at another target: a file dropped from it is copied, after a dialog, as from anywhere else
-    - host paths made absolute by the CLI (`~`, `.` and `..` too): `container create` runs in the daemon, elsewhere
-    - when the sandbox is created (see `--ro`, `-p`, `-v` below); given again when its container is recreated
-    - refused targets: ours under `/mnt/container-sandbox…`, and the workspace (either inside the other)
-    - a named volume's mount point is given to the agent's user by `start.sh` if it can't write there (a new volume's root belongs to root)
-    - a mounted file stops following edits saved by renaming (see the settings mirror)
-    - not offered: tmpfs (empty again at every stop)
-    - tested: a relative folder at the same path (readable, writable, writes on the Mac), a named volume (writable), a file read-only; a refused target; a file from the same-path mount → no dialog
-- our own mounts are explicit (`--mount type=virtiofs`): all folders; only the user's go through `-v`
-    - a symlinked source is re-resolved at each start (tested: repointed between two starts → the new folder)
-- `run -p [HOST_IP:]HOST_PORT:CONTAINER_PORT`: a sandbox's published ports
-    - the daemon relays them (`daemon/port_relays.rs`) while the sandbox runs: it listens on the Mac and connects to the container's IP
-        - the Mac reaches a container on its `--internal` network (tested), so no `container --publish`
-        - the container's IP is looked up per connection: it can change between starts
-        - host IP `0.0.0.0` unless given, Docker's default: reachable from the network
-        - TCP only; stopping the sandbox ends them
-    - a host port in use: the run fails before the container starts (`can't publish …: Address already in use`)
-    - tested: a page served in the container reached from the Mac through the port; stop closed it; a taken port failed the run
-- `run --rm`: remove the sandbox when this run's agent exits by itself (its task ends, or you quit it); a `stop` asked for keeps it
-    - in the registry for the whole run: `ls`, `stop`, `rm` see it; the mark (`remove_after_run`) is stored there too, so a restarted daemon still knows
-    - removed by the daemon on the agent's exit report (after the `--notify` notification, if any), as `rm --force` does: attached or detached, even if the terminal was closed
-    - per run, like `--notify`: a later run without `--rm` clears it
-    - tested: detached → in the registry while it ran, removed after; attached then `stop` → kept; attached, the agent ended inside → removed
-- `inspect <name>`: the sandbox's configuration, the same block `run` prints before starting it; no daemon
-- `update <name> [-a ro|rw] [-v …] [-p …] [-n <policy>] [-f]`: change those settings; each replaces the sandbox's own as a whole, what isn't given is kept
-    - `-a` / `--access ro|rw`: one option with a value, not `--ro` / `--rw`; `run` keeps `--ro` (read-write unless asked)
-    - `-v none` / `-p none`: no volumes / ports; alone (with other values: refused); unambiguous, a volume or port mapping always has a `:`
-    - the only way to change them: `run` keeps behaving the same (they count when it creates the sandbox)
-    - the workspace's access and the volumes are built into the container: changing them rebuilds it now (a note says what's lost: what was installed in it, `~/.claude.json`)
-        - a new container is created before the old one is removed: a failure leaves the sandbox as it was
-    - ports, network policy: no rebuild; the next start reads them
-    - a running sandbox: refused (stop it first, or `--force`, which stops it); not deferred to the next run: errors show where you made the change, not on a later (maybe detached) run, and nothing is pending
-    - through the daemon: rebuilding needs the host listeners' side of the container
-    - tested: refused while running; `--force` with ports only → same container, its files kept; a refused volume target → unchanged; `--ro` + `-v` → rebuilt (new container, old removed, files gone), the next run read-only with the volume
-- `--ro`, `-p`, `-v`, `-n`: count only when `run` creates the sandbox, like `container create`'s options
-    - stored in the registry; every later start (and a recreated container) uses them
-    - a later `run` giving others: a warning per option, and the sandbox's own are used (`update` changes them)
-    - the agent and the workspace stay errors: they decide which sandbox it is, not how it's set up
-    - `run` prints the sandbox's configuration before its container starts (workspace and access, ports, volumes, network); `ls` shows ports, volumes and network, to decide between reusing one and creating one
-    - tested: created with a port and a volume; a later run with other `-p`, `-v`, `--ro` → three warnings, the stored ones used; a run with none → the stored ones
-- all five in `sandbox/sandbox_process.rs`; `main.rs` only parses and dispatches
-- `stop` / `rm` / `prune` / `ls`: the daemon isn't started for them
-    - if it runs, `stop` / `rm` / `prune` first tell it to forget the sandbox (`DaemonRequest::Forget`: its proxy route and running entry, so a stop asked for doesn't notify)
-    - not running, it holds nothing of a sandbox
-- `ls`: every sandbox, running or stopped: id (the name `--name` sets), agent, status, session (resumed by its next `run`), created, access (`rw` / `ro`), workspace
-    - no daemon: reads the registry and `container ls` itself; doesn't start the daemon
+### Application Support (`~/Library/Application Support/container-sandbox/`)
 
-### Container
+- `daemon.sock`, `daemon.log`
+- `registry/<name>.json`, `locks/<name>.lock`: see [Registry](#registry)
+- `sandboxes/<name>/`: mounted into that sandbox's container at `/mnt/container-sandbox` (`ca.pem`, `bin/`, `start.sh`, `agent.sh`)
+    - one per sandbox: a sandbox can't read another's `start.sh` (its task)
+- `sandbox-settings/<name>/<agent>/`: the sandbox's own config folder
+- `read-only-mirror/<name>/`: your settings, copied
+- `mount-sources/<name>/`: the mount source symlinks, to the read-write settings folders
+- all of a sandbox's removed by `rm` / `prune`
 
-- one agent per sandbox, and it is the container's main process
-    - the container runs the agent, not a shell
-    - agent exits → container stops; its state stays for the next `run`
-    - no keep-alive process needed
-- created once: `container create -t -i --name <container id> --network container-sandbox-<name> --cap-drop NET_RAW -v sandboxes/<name>:/mnt/container-sandbox -e … --entrypoint sh <image> /mnt/container-sandbox/start.sh`
-    - entrypoint, env, mounts, TTY are fixed at create; `container start` takes no options
-    - env fixed at create stays valid: proxy / open-url point at the sandbox's own gateway (network persists with the sandbox); CA path never changes
-- each `run`: the daemon rewrites `sandboxes/<id>/start.sh` and `agent.sh`, then the CLI runs `container start -a -i <id>`
-    - `agent.sh` = the provider's startup script: placeholder with the current `expiresAt`, `ANTHROPIC_API_KEY` placeholder if the shell has a key, then `exec` the agent
-    - `start.sh` = the container's setup (helpers, settings symlinks), then runs `agent.sh` as its child and reports the agent's exit code to the daemon
-        - not `exec`: the exit must be reported; for any agent, attached or detached
-        - stdin saved on fd 3 before backgrounding: a background command's stdin is otherwise `/dev/null` (tested: without it the agent had no terminal)
-        - `container stop` signals `start.sh` (the main process): passed on to the agent (tested: stopped in 1s, exit code 143 reported)
-        - Ctrl+C reaches the agent from the terminal; `start.sh` ignores it
-    - reason: fresh credential state every run while the container keeps its filesystem
-    - tested: TTY attaches (`/dev/pts/0`), container stops when the main process exits, the next `start` runs the rewritten file
-    - untested: typed input at a real keyboard through `start -a -i`
-- Claude's mode follows the container's: started attached (`-a -i`) → Claude runs as normal; started detached → Claude runs the task with `-p`
-- detached run: `-p`, with a known session id
-    - `run … --detach <task>` → `start.sh` runs `claude -p --session-id <uuid> "<task>"` (or `--resume <id>`, see the resume rule); `container start` without `-a`
-    - session id: from the agent (`AgentProvider::new_session_id`: its own format), kept in the registry
-    - why `-p`: Claude without `-p` and no one attached just waits for input; `-p` works the task and exits → container stops
-- attaching to a detached sandbox: stop, then resume
-    - why: Apple `container` can't attach a terminal to a running container: it has no `attach`, and `container start -a -i` on a running one fails (tested: `Error: attach is currently unsupported on already running containers`)
-    - so the only way to get a terminal on it: stop it, start it attached, and resume the detached run's session
-    - `run <agent> --name <name>` on a running detached sandbox: asks before interrupting the task, then `container stop`, then `container start -a -i` with `start.sh` running `claude --resume <session-id>`
-    - kept: the conversation (Claude writes it to `~/.claude/projects/…` as it goes, in the persisted filesystem)
-    - lost: in-flight work (a running tool call, a half-applied edit), processes the agent started
-    - finished detached sandbox (stopped): `run <agent> --name <name>` resumes the same session attached, no stop needed
-- resume rule: a run of an existing sandbox, attached or detached, resumes the sandbox's last session, whatever mode that ran in; a new sandbox starts fresh
-    - every new session gets a known id from `AgentProvider::new_session_id` (Claude: a uuid, `--session-id <uuid>`); the registry keeps the last one
-    - a detached run resuming: its task continues the last conversation (`claude -p --resume <id> -- "<task>"`)
-    - last session not on the host (a task that failed before writing one; deleted) → a new session instead of a failing `--resume`
-        - `AgentProvider::session_exists(config_home, workspace, id)`: Claude: `<config home>/projects/<encoded workspace>/<id>.jsonl`
-    - a session switched to inside the agent (`/resume`, `/clear`) isn't seen: the next run resumes the last one the sandbox started
-    - why by id, not `--continue`: `--continue` takes the most recent session in the project folder, which is shared with the host, so it could pick the host's
-    - chosen to match sbx's default behaviour
-    - why: convenience — an attached run continues where the sandbox left off, without picking that session from `/resume`'s list (which also has the host's sessions for this project)
-        - nothing is lost either way: sessions sit in the shared project folder, so `/resume` (in the sandbox or on the host) always reaches them
-- per-agent argv by mode and session, like sbx's `agent-sessions@1` (`prompt: ["-p", "--", "{{.Prompt}}"]`, `resume: ["--resume", "{{.SessionID}}"]`)
-    - `AgentProvider::startup_script(mode, session_id)`; mode: interactive / detached prompt; session: new if its id came from `new_session_id` (the agent keeps a flag), else resumed
-    - why resume isn't a mode: both modes can start or resume a session
-    - each agent has its own (Codex: `codex resume`)
-- image update: an existing sandbox keeps its image until `rm`; a new sandbox gets the latest
+### Keychain
 
-### Workspace
+- real credentials, per sandbox (`<name>/<service>`): see [Credential isolation](#credential-isolation)
 
-- the directory `run` is launched from is mounted into the container at the same path, like sbx
-    - and is the container's working directory: the agent starts there
-    - parent directories are empty placeholders (tested: a sibling file on the Mac isn't visible)
-- `--ro`: mounted read-only (tested: writes fail with `Read-only file system`)
-- read-write: the agent writes as `agent`; on the Mac the files belong to you (tested)
-- fixed at create, like the agent: mounts can't change after `container create`
-    - `run` from another directory is refused; a different `--ro`: a warning, the sandbox's own used (`update -a` changes it)
-- `--mount type=virtiofs,source=<path>,target=<path>[,readonly]` + `-w <path>`
-    - a path with a comma is refused: `--mount` separates fields with commas
+### Config home and global settings
 
-### Global settings
-
+- the agent's host config dir a sandbox uses (Claude: `CLAUDE_CONFIG_DIR` if set (Claude honours it), else `~/.claude` from `home_dir()`)
 - `AgentProvider::setting_mounts(config_home, workspace)` → `Mount { host, in_config_dir, sharing }`
     - `in_config_dir`: relative to the agent's config dir in the container (`settings.json`, `projects/<encoded workspace>`)
-    - `sharing`: `ReadOnly` (linked whole), `ReadOnlyEntries` (each entry linked; the sandbox can add its own), `ReadWrite`
+    - `sharing`: `ReadOnly` (one settings symlink for the whole file or folder), `ReadOnlyEntries` (a settings symlink per entry; the sandbox can add its own), `ReadWrite`
     - called by the CLI on every `run`: the current command's environment decides, like `api_key`
-- Claude's host dir: `CLAUDE_CONFIG_DIR` if set (Claude honours it), else `~/.claude` from `home_dir()`
 - Claude's container dir: resolved inside the container, as Claude resolves it: `AgentProvider::config_dir_in_container()` → `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`, evaluated by `start.sh`
-    - reason: a mount target is fixed on the host at `container create`, before the container's environment exists; so `start.sh` links the config dir to the sandbox's own config folder, mounted at a fixed path of ours
+    - reason: a mount target is fixed on the host at `container create`, before the container's environment exists; so `start.sh` makes the config dir a symlink to the sandbox's own config folder, mounted at a fixed path of ours
     - nothing hardcodes the image's `HOME`
     - `CLAUDE_CONFIG_DIR` not exported: with it set, Claude looks for its main config at `$CLAUDE_CONFIG_DIR/.claude.json`, not the image's `~/.claude.json`
         - the image ships `~/.claude.json` (`autoUpdates`, `installMethod`, …) and a backup of it in `~/.claude/backups/`
         - exported, a new sandbox's first start warned `Claude configuration file not found … A backup file exists`, and the image's settings were ignored
         - tested: no warning, no `CLAUDE_CONFIG_DIR` in Claude's environment, the image's `~/.claude.json` in use
 - the sandbox's own config folder: `sandbox-settings/<name>/<agent>/` (the agent's name: `claude`), mounted read-write at `/mnt/container-sandbox-config`
-    - the agent's config dir in the container is a link to it (`start.sh`); the image's own folder, there at the first start, is moved in without overwriting, then replaced by the link
+    - the config dir symlink: the agent's config dir in the container → it (made by `start.sh`); the image's own folder, there at the first start, is moved in without overwriting, then replaced by the symlink
         - tested: no configuration warning; the image's `~/.claude.json` still used
     - the sandbox's own files: whatever the agent writes there (sessions, plans, its own skills, …), on the Mac, surviving container recreation
     - you can add to one sandbox's settings from the Mac (e.g. a skill), without starting it
-    - the shared settings are linked into it by the daemon, at every `run` and every second: live in a running sandbox, the folder being a mount
-        - links point at container paths (`/mnt/container-sandbox-settings/…`), so they resolve only in the container
-        - never replaces a real file or folder, or a link of the sandbox's own: the sandbox's own wins
-        - linked before the agent first starts: it creates `plugins/` and `projects/` if missing, and a real one would win over the link
-    - removed by `rm` / `prune`
+    - the settings symlinks: in it, one per shared setting, pointing at that setting's mount in the container; made by the daemon at every `run` and every second: live in a running sandbox, the folder being a mount
+        - they point at container paths (`/mnt/container-sandbox-settings/…`), so they resolve only in the container
+        - never replaces a file, folder or symlink of the sandbox's own: the sandbox's own wins
+        - made before the agent first starts: it creates `plugins/` and `projects/` if missing, and its own folder would win over the settings symlink
     - tested: Mac's `CLAUDE.md` and skill readable, not writable (`Read-only file system`); the sandbox's own skill written, on the Mac in its folder, the Mac's `~/.claude/skills` untouched; a skill added on the Mac appears live in the running sandbox
 - Claude
-    - read-only, linked whole: `CLAUDE.md`, `settings.json`, `plugins/` (its entries refer to each other: `installed_plugins.json`)
-    - read-only, each entry linked: `rules/`, `agents/`, `commands/`, `skills/`, `output-styles/`
+    - read-only, one settings symlink each: `CLAUDE.md`, `settings.json`, `plugins/` (its entries refer to each other: `installed_plugins.json`)
+    - read-only, a settings symlink per entry: `rules/`, `agents/`, `commands/`, `skills/`, `output-styles/`
         - the folder itself is the sandbox's: it can add its own entries beside the Mac's; they stay in the sandbox, never reach the Mac
         - a name clash: the sandbox's own wins
-        - an entry deleted on the Mac: its link goes
+        - an entry deleted on the Mac: its settings symlink is removed
         - reason: the host's Claude loads them too, outside the sandbox; writable, a prompt-injected agent could write into them
             - plugins and skills can carry hooks: shell commands → code run on the Mac, unsandboxed
             - `CLAUDE.md`, rules, agents, commands, skills, output styles: instructions → steering the host's Claude
@@ -519,27 +541,26 @@ enum Credential {
     - `settings.json` attention: `env` secrets, `apiKeyHelper` (outranks OAuth), hooks / `statusLine` pointing at macOS paths
 - read-only settings: mirrored, not mounted one by one
     - reason: a single-file mount breaks on a rename-save (editor writes a temp file, renames it over the original; tested: the container then sees `No such file or directory`); a folder mount follows every save (tested)
-    - the daemon copies them into `read-only-mirror/<id>/` (path in the config dir under it), mounted read-only at `/mnt/container-sandbox-settings`
-    - linked into the sandbox's own config folder by the daemon (above): `CLAUDE.md` → `/mnt/container-sandbox-settings/CLAUDE.md`
-        - linked even if missing on the host yet: it appears once the host has it
-    - checked every second, under each sandbox's lock, skipping one removed meanwhile (otherwise the sync recreated a removed sandbox's folders); add, update, delete; written aside then renamed in (never half-written); symlinks followed (depth ≤ 16 against loops)
-    - follows the sandbox's config home (see [Config home](#config-home))
+    - the daemon copies them into `read-only-mirror/<name>/` (path in the config dir under it), mounted read-only at `/mnt/container-sandbox-settings`
+    - settings symlinks to them (above): `CLAUDE.md` → `/mnt/container-sandbox-settings/CLAUDE.md`
+        - made even if missing on the host yet: it appears once the host has it
+    - checked every second, under each sandbox's lock, skipping one removed meanwhile (otherwise the sync recreated a removed sandbox's folders); add, update, delete; written aside then renamed in (never half-written); symlinks in your settings followed (depth ≤ 16 against loops)
+    - follows the sandbox's config home (below)
     - tested live in a running sandbox: rename-save shows up, `agents/` added after creation shows up, writes from the sandbox refused, next run with another config switches
-- read-write settings (the project folder): mounted through a daemon-owned symlink, repointed before each start
+- read-write settings (the project folder): mounted through a mount source symlink, repointed before each start
     - folders only: created on the host if missing (a mount source must exist); an existing non-folder → `run` fails (`read-write setting <path> must be a folder`)
         - reason: a single-file mount breaks on a rename-save, and a missing path doesn't say whether to create a file or a folder
-    - `-v mount-sources/<id>/projects/<encoded workspace>:/mnt/container-sandbox-read-write-settings/projects/<encoded workspace>`; the mount source → `<config home>/projects/<encoded workspace>`
-    - linked into the sandbox's own config folder like the read-only ones: `projects/<encoded workspace>` → the mount
-    - tested: Claude writes its session through the symlinked folder; it appears on the host
-    - why a symlink: every container mount is fixed at `container create` (`container start` takes no options), but the mount source path is resolved at every start (tested: link repointed → the same container sees and writes the new target)
+    - `-v mount-sources/<name>/projects/<encoded workspace>:/mnt/container-sandbox-read-write-settings/projects/<encoded workspace>`; the mount source → `<config home>/projects/<encoded workspace>`
+    - a settings symlink like the read-only ones: `projects/<encoded workspace>` → the mount
+    - tested: Claude writes its session through the mount source symlink; it appears on the host
+    - why a mount source symlink: every container mount is fixed at `container create` (`container start` takes no options), but the mount source path is resolved at every start (tested: repointed → the same container sees and writes the new target)
     - why not a mirror like the read-only settings: the sandbox writes sessions too; a mirror is one-way
     - so the project folder and the read-only settings follow the same config home: consistent
 - different config homes have separate sessions, sandbox or not (e.g. Xcode's bundled Claude vs Homebrew's)
-- our mounts use `--mount`, which separates fields with commas: a path with a comma is refused; a user's `-v` path can't contain a colon
+- tested: global settings: read-only mirror live (rename-save, added folder, writes refused, follows the latest run), project folder read-write; sandbox session appears on the host
 
-### Config home
+#### Config home changes
 
-- the agent's host config dir a sandbox uses (Claude: `CLAUDE_CONFIG_DIR`, else `~/.claude`)
 - kept in the registry (`config_home`), not the mount list: the mounts are derived from it, the agent and the workspace
 - resolved by the CLI on every `run` (new) and compared with the registry's (old)
 
@@ -556,103 +577,140 @@ enum Credential {
 - switching to new drops the sandbox's last session id: that session lives under the old home
 - neither old nor new exists → error (not in the table above)
 - `AgentProvider::config_home()` (CLI, this shell's environment) + `setting_mounts(config_home, workspace)` (daemon, derived)
-- sandboxes made before `config_home` was kept: the next run adopts this shell's home; their container keeps the project mount it was created with (no symlink)
-- tested: create with A; B from no terminal → refused; B from a terminal, `y` → link, mirror and new sessions follow B; nonexistent new → warning, keeps old
+- sandboxes made before `config_home` was kept: the next run adopts this shell's home; their container keeps the project mount it was created with (no mount source symlink)
+- tested: create with A; B from no terminal → refused; B from a terminal, `y` → mount source symlink, mirror and new sessions follow B; nonexistent new → warning, keeps old
+
+### Workspace
+
+- the directory `run` is launched from is mounted into the container at the same path, like sbx
+    - and is the container's working directory: the agent starts there
+    - parent directories are empty placeholders (tested: a sibling file on the Mac isn't visible)
+- `--ro`: mounted read-only (tested: writes fail with `Read-only file system`)
+- read-write: the agent writes as `agent`; on the Mac the files belong to you (tested)
+- fixed at create, like the agent: mounts can't change after `container create`
+    - `run` from another directory is refused; a different `--ro`: a warning, the sandbox's own used (`update -a` changes it)
+- `--mount type=virtiofs,source=<path>,target=<path>[,readonly]` + `-w <path>`
+- tested: same-path mount, working directory, `--ro`, refused from another directory / other `--ro`
+
+## Sandbox
+
+### Why persist
+
+- unfinished work lives in the sandbox
+    - environment the agent built: dependencies, build outputs, databases, images built inside, services
+    - (sbx: unmerged git worktree changes, removed only by `sbx rm`)
+- the agent's memory of the task: conversation history, plans → `claude --resume` next day
+- running without a terminal: detached runs; the sandbox needs its own lifetime, not the CLI's
+- setup cost paid once: image unpack, first-run setup, installs
+- same reasons sbx keeps sandboxes (`sbx ls`: `my-sandbox  claude  ● running …  8h`; `stop` without removing; `rm` / `prune`)
+- a sandbox doesn't depend on its container: the container (and network, folders) belong to the sandbox, which only `rm` / `prune` remove
 
 ### Network
 
-- created with the sandbox, deleted by `rm`
-- the proxy routes by the sandbox's subnet
+- one `--internal` network per sandbox: `container-sandbox-<name>`; created with the sandbox, deleted by `rm`
+    - `network create --internal` without `--subnet`: a free subnet picked (tested: `192.168.128.0/24`)
+    - the proxy routes by the sandbox's subnet
+- `--internal`: container reaches only the Mac
+    - no internet, no DNS → all traffic must go through the proxy (enforced, not advisory)
+    - tested: host gateway reachable; internet / DNS blocked
+- sandbox ↔ sandbox
+    - different networks: blocked (tested: another network's gateway / container)
+    - same network: reachable (tested)
+- attention: the container reaches any Mac service bound to `0.0.0.0` via the LAN IP (tested). Bind those to `127.0.0.1`.
+- `--cap-drop NET_RAW`
+    - can't change its address anyway (no `NET_ADMIN`; tested: `sudo ip addr add` / `del` refused)
+    - raw sockets could still send single packets with a fake source; dropping removes that
+    - cost: `ping`, which can't reach anything on an internal network anyway
 
-### Registry
+### Container
 
-- the only record of sandboxes that exist but aren't running
-- `registry/<name>.json`: one file per sandbox
-    - not in the sandbox's own folder: that one is mounted into its container, which must not edit its own entry (say, add a volume the next rebuild would mount)
-    - no lock of its own: an entry is written only under its sandbox's lock, and sandboxes never share a file
-        - with one file for all, two processes changing different sandboxes could each read, change and write back, losing one change; that needed a registry lock
-    - written atomically (aside, then renamed over): the CLI reads it too
-    - no image: never read; the container knows its own
-    - `session_id`: the sandbox's last session, for `--resume`
-- changed by the daemon (`run`, `update`) and the CLI (`rm`, `prune`); `registry` owns the files: nothing else reads or writes them
-    - the registry doesn't query `container`: `ls` combines the two (`sandbox::sandbox_process`)
-- sandbox names: letters, digits, `.`, `_`, `-`, not starting with `.`, at most 100
-    - reason: a name is part of paths (its entry, folders, lock): `../x` or `a/b` would reach outside the app folder
-    - checked wherever a name becomes a path (the registry, the lock)
-- one operation at a time per sandbox: `sandbox::lock` (`locks/<name>.lock`), held around changing its container, network and folders
-    - taken by `run` (the daemon's prepare), `stop`, `rm`, `prune` (per sandbox), `daemon stop`'s stops
-    - reason: e.g. `rm api` while `run api` recreates its container would leave the registry pointing at a container that was just deleted, or the reverse
-    - per sandbox: operations on different sandboxes don't wait for each other
-    - outside the sandbox's folders, since `rm` deletes those
-    - `rm` / `prune` delete it, still holding it; so is a new sandbox's whose creation failed
-        - a lock is on the file, not the path: a waiter would end up holding a nameless file while a newcomer locks a new one at the path
-        - so `lock` checks, once it holds the lock, that the path still is the file it locked (inode); if not, it locks again
-        - tested: holder deletes it while another waits → the waiter relocks the new file, and a third waits for it (fails without the check)
-- file locks: exclusive `flock`, across processes and across threads of one (`file_lock.rs`); replaces the daemon's in-process operation mutex
-- `ls`: registry + `container ls` for status, read by the CLI
-- a sandbox doesn't depend on its container: the container (and network, folders) belong to the sandbox, which only `rm` / `prune` remove
-- name vs container id: separate; the name is the user's, the container id a uuid
-    - reason: the container can be recreated, and its id can be taken by something else
-- before each `run`, the container is fetched directly (`container inspect <container id>`):
-    - no such container (`container rm` by hand) → created again from the registry; the session resumes (it lives on the Mac)
-        - lost: the container's own filesystem (things installed in it, files outside the workspace)
-        - `ls` meanwhile: `stopped`
-    - a container with the agent's image (`AgentProvider::image()` vs `configuration.image.reference`) → the sandbox's; started
-    - a container with another image → something else took the id: a new container id (uuid), recorded; the other container is left alone
-    - recreating fails → the sandbox stays as it was, recorded; only a half-created container is removed
-    - network gone → created again
-- a new sandbox whose creation fails: everything undone, nothing recorded
-- container stopped outside the CLI → status `stopped`; `run` starts it
-    - network gone, container still there: can't happen
-        - `container network delete` refuses while any container refers to it, stopped or running (tested)
-        - so `rm` deletes the container first, then the network
+- one agent per sandbox, and it is the container's main process
+    - the container runs the agent, not a shell
+    - agent exits → container stops; its state stays for the next `run`
+    - no keep-alive process needed
+- created once: `container create -t -i --name <container id> --network container-sandbox-<name> --cap-drop NET_RAW -v sandboxes/<name>:/mnt/container-sandbox -e … --entrypoint sh <image> /mnt/container-sandbox/start.sh`
+    - entrypoint, env, mounts, TTY are fixed at create; `container start` takes no options
+    - env fixed at create stays valid: proxy / open-url point at the sandbox's own gateway (network persists with the sandbox); CA path never changes
+- our own mounts are explicit (`--mount type=virtiofs`): all folders; only the user's go through `-v`
+    - a source that is a symlink (the mount source symlinks) is re-resolved at each start (tested: repointed between two starts → the new folder)
+    - `--mount` separates fields with commas: a path with a comma is refused; a user's `-v` path can't contain a colon
+- each `run`: the daemon rewrites `sandboxes/<name>/start.sh` and `agent.sh`, then the CLI runs `container start -a -i <id>`
+    - `agent.sh` = the provider's startup script: placeholder with the current `expiresAt`, `ANTHROPIC_API_KEY` placeholder if the shell has a key, then `exec` the agent
+    - `start.sh` = the container's setup (helpers, the config dir symlink), then runs `agent.sh` as its child and reports the agent's exit code to the daemon
+        - not `exec`: the exit must be reported; for any agent, attached or detached
+        - stdin saved on fd 3 before backgrounding: a background command's stdin is otherwise `/dev/null` (tested: without it the agent had no terminal)
+        - `container stop` signals `start.sh` (the main process): passed on to the agent (tested: stopped in 1s, exit code 143 reported)
+        - Ctrl+C reaches the agent from the terminal; `start.sh` ignores it
+    - reason: fresh credential state every run while the container keeps its filesystem
+    - tested: TTY attaches (`/dev/pts/0`), container stops when the main process exits, the next `start` runs the rewritten file
+    - untested: typed input at a real keyboard through `start -a -i`
+- image update: an existing sandbox keeps its image until `rm`; a new sandbox gets the latest
 
-### Credentials
+### Volumes
 
-- Keychain entries per sandbox (`<id>/<service>`) already outlive a run
-- `rm` deletes them
-- CA per daemon run: `sandboxes/<id>/ca.pem` is rewritten; the agent reads it at each `start` (`NODE_EXTRA_CA_CERTS`)
-    - an agent still running when the daemon restarts keeps the old CA → relaunch the agent
+- `run -v HOST[:TARGET][:ro]` / `-v NAME:TARGET[:ro]` (`--volume`): the user's mounts, like `container create -v` / `docker run -v`
+    - a host file or folder, or a named volume (`container volume create`); `-v` infers which, like `container`'s (`--mount` would need a type, and refuses files)
+    - the target defaults to the host path: the same path in the container, like the workspace
+        - a file dropped from such a mount: see [File requests](#file-requests-file_requestsrs)
+    - host paths made absolute by the CLI (`~`, `.` and `..` too): `container create` runs in the daemon, elsewhere
+    - when the sandbox is created (see [`run`](#run)); given again when its container is recreated
+    - refused targets: ours under `/mnt/container-sandbox…`, and the workspace (either inside the other)
+    - a named volume's mount point is given to the agent's user by `start.sh` if it can't write there (a new volume's root belongs to root)
+    - a mounted file stops following edits saved by renaming (see the settings mirror)
+    - not offered: tmpfs (empty again at every stop)
+    - tested: a relative folder at the same path (readable, writable, writes on the Mac), a named volume (writable), a file read-only; a refused target; a file from the same-path mount → no dialog
 
-### API key vs OAuth
+### Ports
 
-- same experience as running `claude` on the host
-- resolved from the CLI's environment on each `run`
-    - `ANTHROPIC_API_KEY` set → real key to the daemon (memory only, never Keychain); container gets `ANTHROPIC_API_KEY=<placeholder>`
-    - not set → OAuth from Keychain, or `/login`
-    - exported by `start.sh`, written fresh for each run
-- interactive, not `-p`: Claude asks once whether to use the detected key
-    - approve → key mode; proxy swaps the placeholder `x-api-key` for the real key
-    - decline → OAuth: `/login` → token endpoint → `on_response` issues `OAuth` → the auth switches from `ApiKey` to `OAuth`
-    - the choice is remembered in the container's `~/.claude.json` → asked once per sandbox
-- `Credential` is one-or-the-other: a decline replaces `ApiKey` with the issued `OAuth`
-- an OAuth login kept in Keychain isn't used while the shell has a key; declining asks for `/login` again
-    - same as the host: `/login` always opens the browser, even with an active credential
-- Claude's own order, for reference: `ANTHROPIC_AUTH_TOKEN` > `ANTHROPIC_API_KEY` > `apiKeyHelper` > … > `/login` OAuth
-- not `settings.json` `apiKeyHelper`: it skips the approval prompt and outranks OAuth, so it's not the host experience
+- `run -p [HOST_IP:]HOST_PORT:CONTAINER_PORT`: a sandbox's published ports
+    - the daemon relays them (`daemon/port_relays.rs`) while the sandbox runs: it listens on the Mac and connects to the container's IP
+        - the Mac reaches a container on its `--internal` network (tested), so no `container --publish`
+        - the container's IP is looked up per connection: it can change between starts
+        - host IP `0.0.0.0` unless given, Docker's default: reachable from the network
+        - TCP only; stopping the sandbox ends them
+    - a host port in use: the run fails before the container starts (`can't publish …: Address already in use`)
+    - tested: a page served in the container reached from the Mac through the port; stop closed it; a taken port failed the run
 
-### Daemon lifecycle
+### Detached run
 
-- stays up while any sandbox is running, attached or detached
-    - reason: a detached sandbox still needs the proxy with no CLI connected
-    - running sandboxes: kept in the daemon's memory, followed, not polled
-        - added: when the daemon prepares a start
-        - removed: when `start.sh` reports the agent's exit (`host_listeners/agent_exits.rs`, port 3132), or when the daemon stops it
-        - why not `container ls` on a timer: `container` has no events or `wait`; being told is exact and costs nothing while idle
-        - why not the CLI session for attached runs: a closed terminal kills the CLI, not the container; `start.sh` knows when the agent really ends
-        - read from `container ls` once, at daemon start: sandboxes already running keep the new daemon up
-    - a run that ends without reporting (`container kill`, a crash): the daemon stays up; `daemon stop` ends it
-    - tested: up while a detached run works, exits on its own after its agent's exit is reported; the same for an attached run stopped with `stop`
-- exits after `IDLE_EXIT` with no session open and no sandbox running
-- `run --detach <task> --notify`: a macOS notification when that task ends by itself (finished / failed with its exit code)
-    - only with `--detach`: attached, you're at the terminal; `--notify` without `--detach` warns and is ignored
-    - a stop you ask for (`stop`, `rm`, `prune`, `daemon stop --force`, resume here) doesn't notify: the daemon forgets the sandbox (or turns the notification off) before it's stopped
-- daemon start: routes for sandboxes already running (detached)
-- a container started directly with `container start` has no proxy route: run sandboxes through the CLI
-- `rm` / `prune` delete the container before its network: `container network delete` refuses while a container refers to it
+- Claude's mode follows the container's: started attached (`-a -i`) → Claude runs as normal; started detached → Claude runs the task with `-p`
+- `run … --detach <task>` → `start.sh` runs `claude -p --session-id <uuid> "<task>"` (or `--resume <id>`, see the resume rule); `container start` without `-a`
+    - session id: from the agent (`AgentProvider::new_session_id`: its own format), kept in the registry
+    - why `-p`: Claude without `-p` and no one attached just waits for input; `-p` works the task and exits → container stops
+    - tested: a task, container stops when done; daemon stays while it runs
+- attaching to a detached sandbox: stop, then resume
+    - why: Apple `container` can't attach a terminal to a running container: it has no `attach`, and `container start -a -i` on a running one fails (tested: `Error: attach is currently unsupported on already running containers`)
+    - so the only way to get a terminal on it: stop it, start it attached, and resume the detached run's session
+    - `run <agent> --name <name>` on a running detached sandbox: asks before interrupting the task, then `container stop`, then `container start -a -i` with `start.sh` running `claude --resume <session-id>`
+    - kept: the conversation (Claude writes it to `~/.claude/projects/…` as it goes, in the persisted filesystem)
+    - lost: in-flight work (a running tool call, a half-applied edit), processes the agent started
+    - finished detached sandbox (stopped): `run <agent> --name <name>` resumes the same session attached, no stop needed
+    - tested: attach while detached task runs → asks; `n` leaves it; attach after the detached task → `claude --resume <session id>` attached
 
-### Open questions
+### Sessions
 
+- resume rule: a run of an existing sandbox, attached or detached, resumes the sandbox's last session, whatever mode that ran in; a new sandbox starts fresh
+    - every new session gets a known id from `AgentProvider::new_session_id` (Claude: a uuid, `--session-id <uuid>`); the registry keeps the last one
+    - a detached run resuming: its task continues the last conversation (`claude -p --resume <id> -- "<task>"`)
+    - last session not on the host (a task that failed before writing one; deleted) → a new session instead of a failing `--resume`
+        - `AgentProvider::session_exists(config_home, workspace, id)`: Claude: `<config home>/projects/<encoded workspace>/<id>.jsonl`
+    - a session switched to inside the agent (`/resume`, `/clear`) isn't seen: the next run resumes the last one the sandbox started
+    - why by id, not `--continue`: `--continue` takes the most recent session in the project folder, which is shared with the host, so it could pick the host's
+    - chosen to match sbx's default behaviour
+    - why: convenience — an attached run continues where the sandbox left off, without picking that session from `/resume`'s list (which also has the host's sessions for this project)
+        - nothing is lost either way: sessions sit in the shared project folder, so `/resume` (in the sandbox or on the host) always reaches them
+- per-agent argv by mode and session, like sbx's `agent-sessions@1` (`prompt: ["-p", "--", "{{.Prompt}}"]`, `resume: ["--resume", "{{.SessionID}}"]`)
+    - `AgentProvider::startup_script(mode, session_id)`; mode: interactive / detached prompt; session: new if its id came from `new_session_id` (the agent keeps a flag), else resumed
+    - why resume isn't a mode: both modes can start or resume a session
+    - each agent has its own (Codex: `codex resume`)
+
+## Open questions
+
+- agents talking to each other
+    - daemon-relayed messages (MCP server: `send_message` / `read_messages`): controlled, logged, networks stay isolated
+    - or: cooperating sandboxes share one network (direct, any protocol, exposes every service; attribution by container IP)
+- containers without `curl` can't use the open-url helper
+- containers without `bash` can't receive login callbacks
 - detached sandbox in API-key mode + daemon restart: the real key lived only in the old daemon's memory → its requests fail until relaunched
     - OAuth is unaffected: reloaded from Keychain
 
