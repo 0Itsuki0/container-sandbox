@@ -1,6 +1,5 @@
 # Itsuki's Development Memo
 
-
 ## Build & signing
 
 - signed with an Apple Development identity (the first in the keychain, any account), identifier `itsuki.enjoy.container-sandbox`
@@ -10,47 +9,26 @@
 - `scripts/codesign.sh <binary>`: the signing
 - `cargo run` / `cargo test`: `.cargo/config.toml` runner → `scripts/sign-and-run.sh` signs `container-sandbox`, then runs it (test binaries unsigned: no Keychain)
 - `scripts/build.sh [--release]`: `cargo build`, then sign — for running the binary directly
-- plain `cargo build` leaves it unsigned
+- plain `cargo build` or `cargo publish` leaves it unsigned
 
 
-## Decisions
+## Decisions / Choices
 
 - use kit images directly, for example: `docker.io/sbx/claude:latest`
     - https://hub.docker.com/u/sbx
     - reason: no manual version management, holding a different docker file for each agent to support
-- egress for handling credentials (generic logic, specific client).
-    - reuse the `egress-gateway` of strands box (for `secret.ref`, use `credsd://` or a [secret-source.<scheme>] table)
-    - agent login, ax: anthropic.com (for endpoints and specification examples: https://github.com/docker/sandbox-kit-spec/tree/main/examples).
+- egress for handling credentials (generic logic, specific client), networks.
+    - agent login, ex: anthropic.com (for endpoints and specification examples: https://github.com/docker/sandbox-kit-spec/tree/main/examples).
     ```yaml
     - type: com.docker.sandbox/credential@1
         name: Anthropic access
-        # optional, faithfully: v2 credentials default to not-required and the
-        # v3 default inverts (an entry is required unless it opts out). A
-        # required credential warns at create when the CLI has no literal
-        # value to ship — which an OAuth record never is; OAuth lives with the
-        # daemon's token manager and the proxy, not the wire payload. Claude
-        # runs without any binding at all (it falls back to /login), so
-        # required would warn spuriously on exactly the healthy OAuth setup.
         optional: true
         description: Anthropic API access (API key or claude.ai OAuth)
         config:
         service: anthropic
         phase: runtime
-        # No proxyManaged here, faithfully: that flag unconditionally
-        # plants the env var as an in-container sentinel whether or not a
-        # host credential is bound — for agents that refuse API-key mode
-        # without the variable present. Claude Code instead derives its
-        # mode from the surfaced credential state (the settings.json hook
-        # below), so a phantom ANTHROPIC_API_KEY would falsely signal key
-        # auth on hosts with no credential at all.
         apiKey:
             name: ANTHROPIC_API_KEY
-            # MIGRATION NOTE: v2 also carried inject rules for
-            # console.anthropic.com and claude.ai — domains its own allowlist
-            # never admitted, so the proxy could never fire them. v3's
-            # inject-within-allow validation surfaces exactly that dead
-            # config; the rules are dropped rather than the allowlist
-            # widened, preserving observable behavior.
             inject:
             - {domain: api.anthropic.com, header: x-api-key, format: "%s"}
             - {domain: mcp-proxy.anthropic.com, header: x-api-key, format: "%s"}
@@ -59,12 +37,6 @@
             sentinels:
             accessToken: sk-ant-oat01-proxy-managed
             refreshToken: sk-ant-ort01-proxy-managed
-            # Full fidelity with v2's credentialFile.template, declaratively:
-            # expiresAt renders as a JSON number, scopes as a JSON array, and
-            # primaryApiKey — the declarative counterpart of the template's
-            # {{if .PrimaryApiKey}} — omits its key when no key is captured.
-            # The structure is JSON-encoded after substitution, so the output
-            # is well-formed no matter what the values contain.
             credentialFile:
             path: ~/.claude/.credentials.json
             structure:
@@ -101,7 +73,37 @@
     - for secret.ref, use `credsd://` or a [secret-source.<scheme>] table
 
 
-## Approach Memo
+## Different Trials
+
+### With `sbx run claude`
+
+No additional configuration / customization
+
+1. Host files: 2
+
+- Host path: directory running the sandbox; Inside the sandbox: same path, access: read/write
+- root skills folder; inside the sandbox: `/home/agent/.claude/skills`, access: ready only. However this is NOT the host skills, it is purely empty. Specifically, *nothing from the host ~/.claude was inherited.*
+- The sandbox is in *direct mode*, aka: when Claude edit or commit in the project folder, the change shows up on your Mac right away.  (implemented with `virtiofs`)
+- The folder above it (/Users/itsuki/Desktop) is an empty placeholder that holds only container-sandbox. Claude can't see your other
+Desktop files, your home folder, ~/.ssh, or other projects.
+- The host's DNS settings (/etc/resolv.conf) are also passed in read-only, but that's a setting, not files.
+
+2. Network: full outbound internet
+- All outbound traffic goes through a proxy on the host (gateway.docker.internal:3128). With no extra configuration, it currently lets everything Claude tried through
+- Services on Mac are reachable through host.docker.internal, if the network policy allows the port.
+
+**Important: Credential Handling**
+
+Even though the login is run with the `/login` command, `.credentials.json` only holds placeholder tokens, and the proxy swaps in the real ones on each request.
+
+3. Starting Docker containers: yes
+
+- The Docker engine (v29.10.2) runs inside the sandbox, not on your Mac's Docker. Its images and data live on the sandbox's own
+disk, and docker ps here won't show your host's containers.
+- Bind mounts (-v) can only reach what the sandbox can see. Mounting /Users/itsuki/Desktop showed just container-sandbox, so
+containers can't reach the rest of your Mac either.
+- To reach a container's port from your Mac, you'd need to publish it with sbx port publish my-sandbox <port>:<port>.
+
 
 ### With Kit image
 
@@ -168,34 +170,6 @@ docker.io/containerd with sudo apt and run a daemon inside the VM. Since Claude 
 | Docker tools in your test | `dockerd` and `containerd` present, but runtime restrictions blocked nested Docker | Docker CLI present, `dockerd` absent |
 | `sbx` configuration | Includes files that `sbx` reads when it creates a sandbox | Standard agent image |
 
-### With `sbx run claude`
-
-No additional configuration / customization
-
-1. Host files: 2
-
-- Host path: directory running the sandbox; Inside the sandbox: same path, access: read/write
-- root skills folder; inside the sandbox: `/home/agent/.claude/skills`, access: ready only. However this is NOT the host skills, it is purely empty. Specifically, *nothing from the host ~/.claude was inherited.*
-- The sandbox is in *direct mode*, aka: when Claude edit or commit in the project folder, the change shows up on your Mac right away.  (implemented with `virtiofs`)
-- The folder above it (/Users/itsuki/Desktop) is an empty placeholder that holds only container-sandbox. Claude can't see your other
-Desktop files, your home folder, ~/.ssh, or other projects.
-- The host's DNS settings (/etc/resolv.conf) are also passed in read-only, but that's a setting, not files.
-
-2. Network: full outbound internet
-- All outbound traffic goes through a proxy on the host (gateway.docker.internal:3128). With no extra configuration, it currently lets everything Claude tried through
-- Services on Mac are reachable through host.docker.internal, if the network policy allows the port.
-
-**Important: Credential Handling**
-
-Even though the login is run with the `/login` command, `.credentials.json` only holds placeholder tokens, and the proxy swaps in the real ones on each request.
-
-3. Starting Docker containers: yes
-
-- The Docker engine (v29.10.2) runs inside the sandbox, not on your Mac's Docker. Its images and data live on the sandbox's own
-disk, and docker ps here won't show your host's containers.
-- Bind mounts (-v) can only reach what the sandbox can see. Mounting /Users/itsuki/Desktop showed just container-sandbox, so
-containers can't reach the rest of your Mac either.
-- To reach a container's port from your Mac, you'd need to publish it with sbx port publish my-sandbox <port>:<port>.
 
 ### Credential handling difference
 

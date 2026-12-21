@@ -1,5 +1,4 @@
 use anyhow::Result;
-use clap::Parser;
 use command::{Access, Command, DaemonCommand, replacement};
 use container_sandbox::daemon;
 use container_sandbox::sandbox::sandbox_process;
@@ -9,7 +8,7 @@ mod command;
 // Maybe forwarding all additional arguments directly to container, such as app storage and etc.
 fn main() -> Result<()> {
     // let _cli = Cli::parse();
-    match Command::parse() {
+    match Command::parse_grouped() {
         Command::Daemon { command } => match command {
             DaemonCommand::Start => daemon::start_daemon()?,
             DaemonCommand::Stop { force } => daemon::stop_daemon(force)?,
