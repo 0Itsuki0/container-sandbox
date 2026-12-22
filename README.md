@@ -1,6 +1,6 @@
 # Container Sandbox
 
-Container Sandboxes creates isolated sandbox environments for AI agents, powered by Apple container.
+Container Sandboxes creates isolated sandbox environments (VM) for AI agents, powered by Apple container.
 
 - Each sandbox is a container (on its own VM) with the directory it was created from mounted at the same path.
 - The agent's credentials stay on the host mac.
@@ -32,6 +32,7 @@ In addition to the differences on
     - for example, for git login.
 3. add agent config (skills, hooks, plugins) to sandbox without running it
     - I want it per sandbox though.
+    - You can actually do it already by editing files in `Application Support/container-sandbox/sandbox-settings`, but I want a little more organized way of doing it.
 
 ## Where I am heading
 
@@ -41,7 +42,8 @@ In addition to the things I need to catch up above.
     - right now, I am only handling the agent login. Other ones still go directly into the sandbox.
 2. Allow user to configure their own services for credential handling (oauth and API key) through the configuration file.
 3. Credential handling for SigV4. (AWS I like you and hate you at the same time.)
-4. Inter-sandbox (agents) talks. (A2A, but among sandboxed agents)
+4. Reflect host side highlight / file selection to agent in sandbox
+5. Inter-sandbox (agents) talks. (A2A, but among sandboxed agents)
     - daemon-relayed messages (`send_message` / `read_messages`): controlled, logged, networks stay isolated, or
     - cooperating sandboxes share one network (direct, any protocol, exposes every service; attribution by container IP)
 
@@ -86,3 +88,10 @@ You can also stop it (interrupt the task) with
 ```bash
 container-sandbox stop <name>
 ```
+
+
+## Architecture
+
+![](./docs/architecture.svg)
+
+[Full architecture reference](./docs/architecture.md)

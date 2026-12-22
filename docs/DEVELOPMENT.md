@@ -7,10 +7,17 @@
     - signed: the Keychain trusts identity + identifier, stable across rebuilds → "Always Allow" once
     - sbx never asks: it's signed by a registered developer (team `9BNSXJN65R`)
 - `scripts/codesign.sh <binary>`: the signing
-- `cargo run` / `cargo test`: `.cargo/config.toml` runner → `scripts/sign-and-run.sh` signs `container-sandbox`, then runs it (test binaries unsigned: no Keychain)
-- `scripts/build.sh [--release]`: `cargo build`, then sign — for running the binary directly
+- `.cargo/config.toml`: signing for `cargo run` / `cargo test`
+- `scripts/build.sh [--release]`: `cargo build`, then sign
 - plain `cargo build` or `cargo publish` leaves it unsigned
 
+Install in the path
+
+```bash
+rm -rf /opt/homebrew/bin/container-sandbox && \
+'scripts/build.sh' --release  && \
+cp 'target/release/container-sandbox' '/opt/homebrew/bin/'
+```
 
 ## Decisions / Choices
 

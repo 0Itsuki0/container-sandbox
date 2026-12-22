@@ -4,8 +4,6 @@ How container-sandbox is built: its processes, what each owns, and why.
 
 ## Architecture Overview
 
-The pieces on the Mac and in each sandbox, and how they connect.
-
 ![](./architecture.svg)
 
 ## Sandbox
@@ -392,7 +390,7 @@ Which hosts a sandbox may reach, and how the egress proxy enforces it.
         - It isn't deny-all, like other sandboxes, because the sandbox holds no credential (placeholders only), so an injected agent can't steal one; what can leave is the workspace (and volumes, and copied files).
         - An allowlist doesn't stop that: the hosts it always ends up allowing (`github.com`, `npmjs.org`) carry data out too, and it costs a policy edit for each install, clone or lookup.
         - The policy is printed before every start; for a workspace with secrets, use `ask:all` or an allowlist.
-    - For example: `allow:google.com,github.com:else-deny`, `deny:evil.com:else-allow`, `ask:all`.
+    - For example: `allow:google.com,*.google.com,github.com,*.github.com:else-deny`, `deny:evil.com,*.evil.com:else-allow`, `ask:all`.
 - It's one value, not `--allow-host` / `--deny-host` / a default: an allow list only means something with `deny` or `ask` for the rest, and a deny list with `allow`; separate options would allow combinations that mean nothing.
 - A policy is refused if it names the same action twice (`allow:x:else-allow`), or uses `all` in a list or with `else`.
 - A listed host matches exactly; `*.example.com` matches its subdomains only, not `example.com`. Claude Code's sandbox `allowedDomains` and Docker's sandbox host lists work the same (`sandbox/network_policy.rs:host_matches`).

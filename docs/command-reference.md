@@ -30,7 +30,7 @@ container-sandbox run [<options>] <agent>
 - `--notify`: With `--detach`: show a notification when the task ends
 - `-p, --publish <ports>`: Publish a port: `[HOST_IP:]HOST_PORT:CONTAINER_PORT` (host IP: `0.0.0.0`). Can be given more than once. When the sandbox is created (default: none, no port is published)
 - `-v, --volume <volume>`: Mount a host path or a named volume: `HOST[:TARGET][:ro]` (target: the same path) or `NAME:TARGET[:ro]`. Can be given more than once. When the sandbox is created. A mounted file stops following edits saved by renaming (default: none, nothing outside the workspace is mounted)
-- `-n, --network <policy>`: The hosts it may reach: `ACTION:all` or `ACTION:HOSTS:else-ACTION`, `ACTION` being `allow`, `deny` or `ask` (a dialog on this Mac per connection); a host matches exactly, `*.HOST` its subdomains. The agent's own hosts are always allowed. When the sandbox is created (default: `allow:all`, every host)
+- `-n, --network <policy>`: The hosts it may reach: `ACTION:all` or `ACTION:HOSTS:else-ACTION`, `ACTION` being `allow`, `deny` or `ask` (a dialog on this Mac per connection); `HOST` matches only itself (`google.com` isn't `www.google.com`), `*.HOST` only its subdomains: list both for both. The agent's own hosts are always allowed. When the sandbox is created (default: `allow:all`, every host)
 - `--rm`: Remove the sandbox when its agent exits (not when it's stopped)
 - `-r, --ro`: Mount the workspace read-only. When the sandbox is created (default: read-write)
 
@@ -62,9 +62,9 @@ container-sandbox run claude --name gh --network "allow:github.com,*.github.com:
 container-sandbox run claude --name careful --network ask:all
 
 # Everything at once: a background task with a notification, the workspace read-only, port 8080
-# published, ~/data mounted read-only at /data, only github.com reachable, removed when the agent exits
+# published, ~/data mounted read-only at /data, only github.com and its subdomains reachable, removed when the agent exits
 container-sandbox run claude --name api --detach "fix the failing tests" --notify --rm --ro \
-    --publish 8080:3000 --volume ~/data:/data:ro --network allow:github.com:else-deny
+    --publish 8080:3000 --volume ~/data:/data:ro --network 'allow:github.com,*.github.com:else-deny'
 ```
 
 ### `container-sandbox stop`
@@ -202,7 +202,7 @@ container-sandbox update [<options>] <name>
 - `-a, --access <access>`: How the workspace is mounted: `ro` (read-only) or `rw` (read-write) (default: unchanged)
 - `-v, --volume <volume>`: The volumes, replacing its own: `HOST[:TARGET][:ro]` or `NAME:TARGET[:ro]`; `none` for no volumes. Can be given more than once (default: unchanged)
 - `-p, --publish <ports>`: The ports, replacing its own: `[HOST_IP:]HOST_PORT:CONTAINER_PORT`; `none` for no ports. Can be given more than once (default: unchanged)
-- `-n, --network <policy>`: The network policy, replacing its own: `ACTION:all` or `ACTION:HOSTS:else-ACTION` (default: unchanged)
+- `-n, --network <policy>`: The network policy, replacing its own: `ACTION:all` or `ACTION:HOSTS:else-ACTION`; `HOST` matches only itself (`google.com` isn't `www.google.com`), `*.HOST` only its subdomains: list both for both (default: unchanged)
 - `-f, --force`: Update the sandbox even if it is running
 
 **Examples**
@@ -217,8 +217,8 @@ container-sandbox update api -a ro -v ~/data
 # Remove all of sandbox "api"'s ports
 container-sandbox update api -p none
 
-# Let sandbox "api" reach only github.com
-container-sandbox update api -n allow:github.com:else-deny
+# Let sandbox "api" reach only github.com and its subdomains
+container-sandbox update api -n 'allow:github.com,*.github.com:else-deny'
 
 # Change all four at once, stopping the sandbox first if it runs
 container-sandbox update api --access rw --volume none --publish 3000:3000 --network ask:all --force

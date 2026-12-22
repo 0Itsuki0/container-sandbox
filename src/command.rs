@@ -83,7 +83,8 @@ pub(crate) enum Command {
         volume: Vec<Volume>,
         #[arg(short, long, value_name = "POLICY", help = "The hosts it may reach: ACTION:all or ACTION:HOSTS:else-ACTION,\n\
             ACTION being allow, deny or ask (a dialog on this Mac per connection);\n\
-            a host matches exactly, *.HOST its subdomains.\n\
+            HOST matches only itself (google.com isn't www.google.com),\n\
+            *.HOST only its subdomains: list both for both.\n\
             The agent's own hosts are always allowed.\n\
             When the sandbox is created [default: allow:all, every host]")]
         network: Option<NetworkPolicy>,
@@ -142,7 +143,7 @@ pub(crate) enum Command {
             changing them rebuilds it, losing what was installed in it.\n\
             Ports and the network policy apply from its next start.\n\n\
             A running sandbox isn't changed: stop it first, or use --force.",
-        after_help = "Examples:\n  container-sandbox update api -p 8080:3000\n  container-sandbox update api -a ro -v ~/data\n  container-sandbox update api -p none\n  container-sandbox update api -n allow:github.com:else-deny"
+        after_help = "Examples:\n  container-sandbox update api -p 8080:3000\n  container-sandbox update api -a ro -v ~/data\n  container-sandbox update api -p none\n  container-sandbox update api -n 'allow:github.com,*.github.com:else-deny'"
     )]
     #[command(group = clap::ArgGroup::new("change").required(true).multiple(true))]
     #[command(override_usage = "container-sandbox update [OPTIONS] <NAME>\n       \
@@ -160,7 +161,9 @@ pub(crate) enum Command {
             none for no ports [default: unchanged]")]
         publish: Vec<ValueOrNone<PortMapping>>,
         #[arg(short, long, value_name = "POLICY", group = "change", help = "The network policy, replacing its own:\n\
-            ACTION:all or ACTION:HOSTS:else-ACTION\n\
+            ACTION:all or ACTION:HOSTS:else-ACTION;\n\
+            HOST matches only itself (google.com isn't www.google.com),\n\
+            *.HOST only its subdomains: list both for both\n\
             [default: unchanged]")]
         network: Option<NetworkPolicy>,
         #[arg(short, long, help = "Update the sandbox even if it is running")]
