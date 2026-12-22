@@ -1,6 +1,7 @@
-//! Processing sandboxes: `run`, `ls`, `stop`, `rm`, `prune`, as the CLI runs them. `run` has the daemon prepare the
-//! sandbox (it owns the proxy and the sandboxes' routes), then starts the container itself; the
-//! others need no daemon and don't start it. If it runs, `stop`, `rm` and `prune` first tell it to
+//! Processing sandboxes: `run`, `inspect`, `update`, `ls`, `stop`, `rm`, `prune`, as the CLI runs
+//! them. `run` creates the sandbox (or its container) itself, so an image download shows here, has the
+//! daemon prepare it (the proxy's CA and route, this run's credential and scripts), then starts the
+//! container itself; the others need no daemon and don't start it. If it runs, `stop`, `rm` and `prune` first tell it to
 //! forget the sandbox (its proxy route, its running entry, so a stop asked for doesn't notify).
 
 use std::collections::BTreeSet;
@@ -17,7 +18,8 @@ use super::lock;
 use super::Sandbox;
 use super::registry;
 use super::{PortMapping, Volume};
-use crate::daemon::{self, DaemonRequest, DaemonResponse};
+use super::setup::{self, SettingsUpdate, Workspace};
+use crate::daemon::{self, DaemonRequest, DaemonResponse, HostListeners};
 use crate::egress::{Egress, NetworkPolicy};
 use crate::{agent, paths};
 
@@ -49,22 +51,21 @@ pub fn run(
         warn_creation_settings_ignored(&existing, read_only, &publish, &volumes, network.as_ref());
         config_home = choose_config_home(requested_name, &existing.config_home, config_home)?;
     }
-    let mut request = DaemonRequest::PrepareRun {
-        name,
+    let name = name.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let workspace = Workspace { path: workspace, read_only, config_home: config_home.clone() };
+    let network = network.unwrap_or_default();
+    setup::ensure_created(&name, &agent, &publish, &volumes, &network, &workspace, &HostListeners)?;
+    let request = DaemonRequest::PrepareRun {
+        name: name.clone(),
         agent,
         api_key,
         detach_task: detach_task.clone(),
         notify_on_exit: notify_on_exit && detach_task.is_some(),
-        ports: publish,
-        volumes,
-        network: network.unwrap_or_default(),
         remove_after_run,
-        workspace,
-        read_only,
         config_home,
     };
     let (session, response) = daemon::open_session(daemon::connect_to_daemon()?, &request)?;
-    let DaemonResponse::RunPrepared { name, mut container_id, running } = response else {
+    let DaemonResponse::RunPrepared { mut container_id, running } = response else {
         bail!("unexpected response from the daemon");
     };
     if let Some(sandbox) = registry::find(&name)? {
@@ -72,7 +73,7 @@ pub fn run(
     }
 
     if detach_task.is_some() {
-        let started = run_container(&["start", &container_id]).map(|_| ());
+        let started = run_container_showing_messages(&["start", &container_id]);
         daemon::close_session(session);
         started?;
         println!("{name}: running detached");
@@ -93,9 +94,6 @@ pub fn run(
         stop(&name)?;
         // Prepared again now that it's stopped: the sandbox is attached from here on.
         daemon::close_session(session);
-        if let DaemonRequest::PrepareRun { name: requested_name, .. } = &mut request {
-            *requested_name = Some(name.clone());
-        }
         let response;
         (session, response) = daemon::open_session(daemon::connect_to_daemon()?, &request)?;
         let DaemonResponse::RunPrepared { container_id: prepared_container_id, .. } = response else {
@@ -127,12 +125,8 @@ pub fn update(
     if force {
         stop(name)?;
     }
-    let request = DaemonRequest::Update { name: name.to_owned(), read_only, volumes, ports, network };
-    let (session, response) = daemon::open_session(daemon::connect_to_daemon()?, &request)?;
-    daemon::close_session(session);
-    let DaemonResponse::Updated { container_rebuilt } = response else {
-        bail!("unexpected response from the daemon");
-    };
+    let container_rebuilt =
+        setup::update(name, SettingsUpdate { read_only, volumes, ports, network }, &HostListeners)?;
     if container_rebuilt {
         eprintln!(
             "note: {name}'s container was rebuilt: what was installed in it, and the agent's state in its home folder (~/.claude.json), are gone"
@@ -346,7 +340,7 @@ fn remove_sandbox(sandbox: &Sandbox) -> Result<()> {
     daemon::forget_sandbox(&sandbox.name)?;
     stop_if_running(sandbox)?;
     if container_image(&sandbox.container_id)?.is_some() {
-        run_container(&["rm", &sandbox.container_id])?;
+        run_container_showing_messages(&["rm", &sandbox.container_id])?;
     }
     // Refused while a container refers to it: the container goes first.
     let _ = run_container(&["network", "delete", &network_name(&sandbox.name)]);
@@ -364,7 +358,7 @@ fn remove_sandbox(sandbox: &Sandbox) -> Result<()> {
 fn stop_if_running(sandbox: &Sandbox) -> Result<bool> {
     let running = container_states()?.get(&sandbox.container_id) == Some(&ContainerState::Running);
     if running {
-        run_container(&["stop", &sandbox.container_id])?;
+        run_container_showing_messages(&["stop", &sandbox.container_id])?;
     }
     Ok(running)
 }

@@ -50,7 +50,7 @@ pub(super) fn start(egress: &Arc<Egress>, running: &Arc<RunningSandboxes>) {
 }
 
 /// The listeners' side in every sandbox, for `sandbox::setup`.
-pub(super) struct HostListeners;
+pub(crate) struct HostListeners;
 
 impl HostServices for HostListeners {
     fn write_helpers(&self, bin: &Path) -> Result<()> {

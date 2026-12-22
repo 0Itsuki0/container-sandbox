@@ -1,6 +1,8 @@
-//! Setting a sandbox up for a run: creating it (network, folders, container, registry entry),
-//! recreating its container when gone, its settings, and its scripts. A sandbox owns its container,
-//! network and folders.
+//! Setting a sandbox up for a run. The CLI creates it (network, folders, container, registry entry),
+//! or recreates its network and container when gone (`ensure_created`), and rebuilds it (`update`):
+//! creating a container may need its image downloaded, and the download shows in the user's terminal. The daemon then
+//! writes what each run needs: the proxy's CA, the helpers, the settings, the scripts (`prepare`).
+//! A sandbox owns its container, network and folders.
 
 use std::ffi::OsString;
 use std::os::unix::fs::symlink;
@@ -10,7 +12,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
 
-use super::container::{ContainerState, container_image, container_states, network_name, run_container};
+use super::container::{
+    ContainerState, container_image, container_states, network_name, run_container, run_container_showing_messages,
+};
 use super::Sandbox;
 use super::registry;
 use super::{PortMapping, Volume, lock, mirror};
@@ -61,7 +65,6 @@ pub(crate) trait HostServices {
 
 /// A sandbox ready for `container start`.
 pub(crate) struct Prepared {
-    pub(crate) name: String,
     pub(crate) container_id: String,
     /// Already running (a detached task): this prepared no start.
     pub(crate) running: bool,
@@ -75,25 +78,22 @@ pub(crate) struct Prepared {
     pub(crate) remove_after_run: bool,
 }
 
-/// Create sandbox `name` (or a new uuid) if missing, with `ports`, `volumes`, `network` and the
-/// workspace's access (they count only then), its container if missing, and write its scripts for this run, for `provider` (this run's credential). `ca_pem`: the proxy's CA.
-pub(crate) fn prepare(
-    name: Option<String>,
+/// Sandbox `name` as a run needs it, by the CLI: created if missing, with `ports`, `volumes`,
+/// `network` and the workspace's access (they count only then); an existing one's network and
+/// container created again if gone. `services`: the host listeners' side of its container.
+pub(crate) fn ensure_created(
+    name: &str,
     agent: &str,
-    provider: &dyn AgentProvider,
-    detach_task: Option<&str>,
     ports: &[PortMapping],
     volumes: &[Volume],
     network: &NetworkPolicy,
-    remove_after_run: bool,
     workspace: &Workspace,
-    ca_pem: &str,
     services: &dyn HostServices,
-) -> Result<Prepared> {
-    let name = name.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let lock = lock::acquire(&name)?;
-    let (mut sandbox, created) = match registry::find(&name)? {
-        Some(sandbox) => {
+) -> Result<()> {
+    let provider = agent::get(agent, None).with_context(|| format!("unsupported agent: {agent}"))?;
+    let lock = lock::acquire(name)?;
+    match registry::find(name)? {
+        Some(mut sandbox) => {
             ensure!(sandbox.agent == agent, "sandbox {name} runs {}, not {agent}", sandbox.agent);
             // Mounts are fixed when the container is created.
             ensure!(
@@ -104,28 +104,41 @@ pub(crate) fn prepare(
             );
             // `--ro`, ports, volumes and the network policy count only when it's created: its own
             // are used (the CLI warns).
-            (sandbox, false)
+            ensure_network(name)?;
+            ensure_container(&mut sandbox, provider.image(), services)
         }
-        None => match create(&name, agent, provider, ports, volumes, network, workspace, ca_pem, services) {
-            Ok(sandbox) => (sandbox, true),
+        None => match create(name, agent, provider.as_ref(), ports, volumes, network, workspace, services) {
+            Ok(()) => Ok(()),
             // Nothing of it was recorded: neither is its lock.
             Err(error) => {
                 let _ = lock.delete_file();
-                return Err(error);
+                Err(error)
             }
         },
-    };
-    if sandbox.config_home != workspace.config_home {
+    }
+}
+
+/// Write sandbox `name`'s files for this run, by the daemon: the proxy's CA (`ca_pem`, this daemon's),
+/// the helpers, the settings, and its scripts for `provider` (this run's credential). The CLI created
+/// it first (`ensure_created`). `config_home`: the agent's host config dir, chosen by the CLI.
+pub(crate) fn prepare(
+    name: &str,
+    provider: &dyn AgentProvider,
+    detach_task: Option<&str>,
+    remove_after_run: bool,
+    config_home: &Path,
+    ca_pem: &str,
+    services: &dyn HostServices,
+) -> Result<Prepared> {
+    let _sandbox_lock = lock::acquire(name)?;
+    let mut sandbox = registry::find(name)?.ok_or_else(|| anyhow!("no sandbox {name}"))?;
+    if sandbox.config_home != config_home {
         // The CLI chose to switch: the last session lives under the old home, so it isn't
         // found under the new one, and a new session starts.
-        sandbox.config_home = workspace.config_home.clone();
+        sandbox.config_home = config_home.to_owned();
         registry::add(sandbox.clone())?;
         // The old home's settings must not linger in the mirror.
-        let _ = std::fs::remove_dir_all(paths::read_only_mirror_dir(&name)?);
-    }
-    if !created {
-        ensure_network(&name)?;
-        ensure_container(&mut sandbox, provider.image(), ca_pem, services)?;
+        let _ = std::fs::remove_dir_all(paths::read_only_mirror_dir(name)?);
     }
     let running = container_states()?.get(&sandbox.container_id) == Some(&ContainerState::Running);
     if detach_task.is_some() {
@@ -137,12 +150,9 @@ pub(crate) fn prepare(
         registry::add(sandbox.clone())?;
     }
     // A run resumes the sandbox's last session, attached or detached, whatever mode that ran
-    // in, if it's there to resume (a task that failed early wrote none; it may have been deleted).
-    // Otherwise a new one, with a known id kept as the sandbox's last session. Created by this
-    // run: its id is already new (`create` asked this provider for it).
-    if !created
-        && !provider.session_exists(&workspace.config_home, &workspace.path, &sandbox.session_id)
-    {
+    // in, if it's there to resume (a task that failed early wrote none; it may have been deleted;
+    // a new sandbox has none yet). Otherwise a new one, with a known id kept as the sandbox's last session.
+    if !provider.session_exists(&sandbox.config_home, &sandbox.workspace, &sandbox.session_id) {
         sandbox.session_id = provider.new_session_id();
         registry::add(sandbox.clone())?;
     }
@@ -150,12 +160,14 @@ pub(crate) fn prepare(
         Some(prompt) => StartMode::Detached { prompt },
         None => StartMode::Interactive,
     };
+    // Every run: this daemon's CA, which the agent reads at each start.
+    write_ca_and_helpers(name, ca_pem, services)?;
     // Linked before the agent starts: it creates some of these folders (`plugins`, `projects`) if
     // missing, and a real one would win over the link (tested).
     sync_settings(&sandbox)?;
-    let (subnet, gateway) = network_subnet_and_gateway(&network_name(&name))?;
+    let (subnet, gateway) = network_subnet_and_gateway(&network_name(name))?;
     let bin = bin_dir_in_container();
-    let dir = paths::sandbox_dir(&name)?;
+    let dir = paths::sandbox_dir(name)?;
     std::fs::write(dir.join(AGENT_SCRIPT), provider.startup_script(&mode, &sandbox.session_id))?;
     let volume_ownership: String = sandbox.volumes.iter().filter_map(Volume::ownership_line).collect();
     let start_script = format!(
@@ -166,7 +178,6 @@ pub(crate) fn prepare(
     );
     std::fs::write(dir.join(START_SCRIPT), start_script)?;
     Ok(Prepared {
-        name,
         container_id: sandbox.container_id,
         running,
         subnet,
@@ -184,16 +195,11 @@ pub(crate) struct SettingsUpdate {
     pub(crate) network: Option<NetworkPolicy>,
 }
 
-/// Apply `changes` to stopped sandbox `name`. The workspace's access and the volumes are fixed in
-/// its container: if they change, the container is rebuilt now, a new one created before the old
-/// one is removed, so a failure leaves the sandbox as it was. Ports and the network policy aren't:
-/// the next start reads them. Returns whether the container was rebuilt.
-pub(crate) fn update(
-    name: &str,
-    changes: SettingsUpdate,
-    ca_pem: &str,
-    services: &dyn HostServices,
-) -> Result<bool> {
+/// Apply `changes` to stopped sandbox `name`, by the CLI. The workspace's access and the volumes are
+/// fixed in its container: if they change, the container is rebuilt now, a new one created before
+/// the old one is removed, so a failure leaves the sandbox as it was. Ports and the network policy
+/// aren't: the next start reads them. Returns whether the container was rebuilt.
+pub(crate) fn update(name: &str, changes: SettingsUpdate, services: &dyn HostServices) -> Result<bool> {
     let _sandbox_lock = lock::acquire(name)?;
     let mut sandbox = registry::find(name)?.ok_or_else(|| anyhow!("no sandbox {name}"))?;
     ensure!(
@@ -223,25 +229,16 @@ pub(crate) fn update(
     if rebuild {
         let old_container_id = std::mem::replace(&mut sandbox.container_id, uuid::Uuid::new_v4().to_string());
         ensure_network(name)?;
-        write_ca_and_helpers(name, ca_pem, services)?;
         if let Err(error) = create_container(&sandbox, provider.image(), services) {
             let _ = run_container(&["rm", &sandbox.container_id]);
             return Err(error);
         }
         if container_image(&old_container_id)?.is_some() {
-            run_container(&["rm", &old_container_id])?;
+            run_container_showing_messages(&["rm", &old_container_id])?;
         }
     }
     registry::add(sandbox)?;
     Ok(rebuild)
-}
-
-/// Give every sandbox `ca_pem` (a new daemon's proxy CA) and the current helpers.
-pub(crate) fn refresh_ca_and_helpers(ca_pem: &str, services: &dyn HostServices) -> Result<()> {
-    for sandbox in registry::list()? {
-        write_ca_and_helpers(&sandbox.name, ca_pem, services)?;
-    }
-    Ok(())
 }
 
 /// Bring every sandbox's settings up to date with its config home: the mirror, and the links in
@@ -292,12 +289,11 @@ fn create(
     volumes: &[Volume],
     network_policy: &NetworkPolicy,
     workspace: &Workspace,
-    ca_pem: &str,
     services: &dyn HostServices,
-) -> Result<Sandbox> {
+) -> Result<()> {
     network_policy.ensure_lists_none_of(provider.intercepted_hosts())?;
     let network = network_name(name);
-    run_container(&["network", "create", "--internal", &network])?;
+    run_container_showing_messages(&["network", "create", "--internal", &network])?;
     let sandbox = Sandbox {
         name: name.to_owned(),
         agent: agent.to_owned(),
@@ -316,8 +312,6 @@ fn create(
         ensure_target_is_free(&volume.target, &workspace.path)?;
     }
     let created = (|| {
-        write_ca_and_helpers(name, ca_pem, services)?;
-        std::fs::create_dir_all(paths::read_only_mirror_dir(name)?)?;
         create_container(&sandbox, provider.image(), services)?;
         registry::add(sandbox.clone())
     })();
@@ -330,24 +324,18 @@ fn create(
         let _ = std::fs::remove_dir_all(paths::sandbox_settings_dir(name)?);
         return Err(error);
     }
-    Ok(sandbox)
+    Ok(())
 }
 
 /// An existing sandbox's container, as it must be for this run. The container belongs to the
 /// sandbox: recreated if it's gone, under a new id if its id is taken by another image's
 /// container. A failure leaves the sandbox as it was, recorded.
-fn ensure_container(
-    sandbox: &mut Sandbox,
-    image: &str,
-    ca_pem: &str,
-    services: &dyn HostServices,
-) -> Result<()> {
+fn ensure_container(sandbox: &mut Sandbox, image: &str, services: &dyn HostServices) -> Result<()> {
     match container_image(&sandbox.container_id)? {
         Some(reference) if reference == image => return Ok(()),
         Some(_) => sandbox.container_id = uuid::Uuid::new_v4().to_string(),
         None => {}
     }
-    write_ca_and_helpers(&sandbox.name, ca_pem, services)?;
     if let Err(error) = create_container(sandbox, image, services) {
         let _ = run_container(&["rm", &sandbox.container_id]);
         return Err(error);
@@ -377,7 +365,10 @@ fn create_container(sandbox: &Sandbox, image: &str, services: &dyn HostServices)
         .collect();
     repoint_mount_sources(name, &read_write)?;
     let config = agent_config_dir(sandbox)?;
-    std::fs::create_dir_all(&config)?;
+    // Mount sources must exist; filled by each run's `prepare`.
+    for dir in [&config, &paths::sandbox_dir(name)?, &paths::read_only_mirror_dir(name)?] {
+        std::fs::create_dir_all(dir)?;
+    }
     let path = sandbox.workspace.display().to_string();
     let proxy = format!("http://{gateway}:{PROXY_PORT}");
     let env = [
@@ -420,8 +411,8 @@ fn create_container(sandbox: &Sandbox, image: &str, services: &dyn HostServices)
         args.extend(["-e", variable]);
     }
     args.extend(["--entrypoint", "sh", image, &start]);
-    run_container(&args)?;
-    Ok(())
+    // Its messages shown: on a terminal, they include downloading the image if it isn't on this Mac.
+    run_container_showing_messages(&args)
 }
 
 /// A `--mount` of folder `source` at `target`.
@@ -589,7 +580,7 @@ fn bin_dir_in_container() -> String {
 fn ensure_network(name: &str) -> Result<()> {
     let network = network_name(name);
     if network_subnet_and_gateway(&network).is_err() {
-        run_container(&["network", "create", "--internal", &network])?;
+        run_container_showing_messages(&["network", "create", "--internal", &network])?;
     }
     Ok(())
 }

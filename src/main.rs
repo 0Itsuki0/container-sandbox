@@ -12,8 +12,8 @@ fn main() -> Result<()> {
         Command::Daemon { command } => match command {
             DaemonCommand::Start => daemon::start_daemon()?,
             DaemonCommand::Stop { force } => daemon::stop_daemon(force)?,
-            DaemonCommand::Status => print_daemon_status()?,
-            DaemonCommand::Logs => print!("{}", std::fs::read_to_string(daemon::log_path()?).unwrap_or_default()),
+            DaemonCommand::Status => daemon::print_daemon_status()?,
+            DaemonCommand::Logs => daemon::print_daemon_log()?,
             DaemonCommand::Run => daemon::run()?,
         },
         Command::Run { agent, name, detach, notify, publish, volume, network, rm, ro } => {
@@ -34,42 +34,6 @@ fn main() -> Result<()> {
             sandbox_process::update(&name, read_only, volumes, ports, network, force)?
         }
     }
-    // ensure!(
-    //     cli.from.agent != cli.to.agent,
-    //     "source and destination agents must be different"
-    // );
-    // let from = providers::get(&cli.from.agent)
-    //     .with_context(|| format!("unsupported source agent: {}", cli.from.agent))?;
-    // let to = providers::get(&cli.to.agent)
-    //     .with_context(|| format!("unsupported destination agent: {}", cli.to.agent))?;
-    // let workspace = match cli.workspace {
-    //     Some(path) => path,
-    //     None => std::env::current_dir()?,
-    // };
-    // let source_session = cli
-    //     .from
-    //     .session
-    //     .as_deref()
-    //     .context("source session is required")?;
-    // let history = from.history(source_session, &workspace)?;
-    // let destination_session = to.write_history(&history, cli.to.session.as_deref(), &workspace)?;
-    // println!(
-    //     "Synced {} events to {}:{}",
-    //     history.len(),
-    //     to.agent(),
-    //     destination_session
-    // );
-    Ok(())
-}
 
-fn print_daemon_status() -> Result<()> {
-    let status = daemon::daemon_status()?;
-    let state = match status.pid {
-        Some(pid) => format!("● running (pid {pid})"),
-        None => "○ stopped".to_owned(),
-    };
-    println!("Status:  {state}");
-    println!("Socket:  {}", status.socket.display());
-    println!("Logs:    {}", status.log.display());
     Ok(())
 }

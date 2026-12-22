@@ -131,7 +131,8 @@ pub(super) fn images_in_use() -> Result<HashSet<String>> {
     Ok(containers.into_iter().map(|container| container.configuration.image.reference).collect())
 }
 
-/// Run `container args…`, returning its stdout.
+/// Run `container args…`, returning its stdout, showing nothing: for queries whose output is parsed,
+/// and cleanups whose failure is expected.
 pub(super) fn run_container(args: &[&str]) -> Result<String> {
     let output = Command::new(CONTAINER_CLI)
         .args(args)
@@ -148,8 +149,10 @@ pub(super) fn run_container(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-/// Run `container args…`, its messages (stderr) shown to the user as it prints them: e.g.
-/// `image rm`'s `Reclaimed 753.7 MB in disk space`. Its stdout isn't shown.
+/// Run `container args…` for an action, its messages (stderr) shown to the user as it prints them:
+/// its progress (e.g. `create`'s image download, `image rm`'s `Reclaimed 753.7 MB in disk space`) and
+/// its errors. Its stdout, the name of what it acted on, isn't shown. Run by the daemon, they go to
+/// its log.
 pub(super) fn run_container_showing_messages(args: &[&str]) -> Result<()> {
     let status = Command::new(CONTAINER_CLI)
         .args(args)

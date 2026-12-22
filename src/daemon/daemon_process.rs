@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,7 +21,7 @@ use crate::egress::{Egress, PROXY_PORT};
 use crate::paths;
 use crate::sandbox::PortMapping;
 use crate::sandbox::sandbox_process;
-use crate::sandbox::setup::{self, SettingsUpdate, Workspace};
+use crate::sandbox::setup;
 
 /// How long the daemon stays with no connection and no running sandbox before exiting:
 /// lets a relaunch reuse it, and ends a daemon that started but never got a request.
@@ -124,24 +123,22 @@ pub fn forget_sandbox(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub struct DaemonStatus {
-    /// Its process, while it runs.
-    pub pid: Option<u32>,
-    pub socket: PathBuf,
-    pub log: PathBuf,
+/// `daemon status`: whether the daemon runs (its pid), its socket and its log.
+pub fn print_daemon_status() -> Result<()> {
+    let state = match launchd::pid()? {
+        Some(pid) => format!("● running (pid {pid})"),
+        None => "○ stopped".to_owned(),
+    };
+    println!("Status:  {state}");
+    println!("Socket:  {}", paths::daemon_socket()?.display());
+    println!("Logs:    {}", paths::daemon_log()?.display());
+    Ok(())
 }
 
-pub fn daemon_status() -> Result<DaemonStatus> {
-    Ok(DaemonStatus {
-        pid: launchd::pid()?,
-        socket: paths::daemon_socket()?,
-        log: paths::daemon_log()?,
-    })
-}
-
-/// The daemon's log.
-pub fn log_path() -> Result<PathBuf> {
-    paths::daemon_log()
+/// `daemon logs`: the daemon's log.
+pub fn print_daemon_log() -> Result<()> {
+    print!("{}", std::fs::read_to_string(paths::daemon_log()?).unwrap_or_default());
+    Ok(())
 }
 
 /// Run the daemon until it's idle for `IDLE_EXIT`. Started by launchd, which owns its socket and
@@ -153,8 +150,8 @@ pub fn run() -> Result<()> {
 
     let any = Ipv4Addr::UNSPECIFIED;
     let egress = Arc::new(Egress::start(SocketAddr::from((any, PROXY_PORT)), host_listeners::ask_to_connect)?);
-    // No proxy routes and no Keychain reads here: a sandbox gets its route when it's run.
-    setup::refresh_ca_and_helpers(egress.ca_cert_pem(), &HostListeners)?;
+    // No proxy routes and no Keychain reads here: a sandbox gets its route (and this daemon's CA)
+    // when it's run.
     // Once, at start: sandboxes already running (this daemon replaced one) keep it up.
     let mut already_running = HashMap::new();
     for sandbox in sandbox_process::running_sandboxes()? {
@@ -241,40 +238,22 @@ fn handle_request(
     request: DaemonRequest,
 ) -> Result<DaemonResponse> {
     Ok(match request {
-        DaemonRequest::PrepareRun {
-            name,
-            agent,
-            api_key,
-            detach_task,
-            notify_on_exit,
-            ports,
-            volumes,
-            network,
-            remove_after_run,
-            workspace,
-            read_only,
-            config_home,
-        } => {
-            let workspace = Workspace { path: workspace, read_only, config_home };
+        DaemonRequest::PrepareRun { name, agent, api_key, detach_task, notify_on_exit, remove_after_run, config_home } => {
             // A fresh provider each run: this run's API key, or the OAuth one from Keychain.
             let provider = agent::get(&agent, api_key.as_deref())
                 .with_context(|| format!("unsupported agent: {agent}"))?;
             let prepared = setup::prepare(
-                name,
-                &agent,
+                &name,
                 provider.as_ref(),
                 detach_task.as_deref(),
-                &ports,
-                &volumes,
-                &network,
                 remove_after_run,
-                &workspace,
+                &config_home,
                 egress.ca_cert_pem(),
                 &HostListeners,
             )?;
             // Its proxy route, with this run's credential.
-            egress.remove(&prepared.name);
-            egress.add(&prepared.name, prepared.subnet, vec![provider], prepared.network)?;
+            egress.remove(&name);
+            egress.add(&name, prepared.subnet, vec![provider], prepared.network)?;
             // A running one is still running its earlier start: this prepared none.
             if !prepared.running {
                 let port_relays = start_port_relays(&prepared.ports, &prepared.container_id)?;
@@ -283,13 +262,9 @@ fn handle_request(
                     remove_after_run: prepared.remove_after_run,
                     _port_relays: port_relays,
                 };
-                running.lock().unwrap().insert(prepared.name.clone(), entry);
+                running.lock().unwrap().insert(name, entry);
             }
-            DaemonResponse::RunPrepared {
-                name: prepared.name,
-                container_id: prepared.container_id,
-                running: prepared.running,
-            }
+            DaemonResponse::RunPrepared { container_id: prepared.container_id, running: prepared.running }
         }
         DaemonRequest::StopAll { force } => {
             let sandboxes = sandbox_process::running_sandboxes()?;
@@ -308,11 +283,6 @@ fn handle_request(
                 }
             }
             DaemonResponse::AllStopped { names }
-        }
-        DaemonRequest::Update { name, read_only, volumes, ports, network } => {
-            let changes = SettingsUpdate { read_only, volumes, ports, network };
-            let container_rebuilt = setup::update(&name, changes, egress.ca_cert_pem(), &HostListeners)?;
-            DaemonResponse::Updated { container_rebuilt }
         }
         DaemonRequest::Forget { name } => {
             forget(egress, running, &name);
