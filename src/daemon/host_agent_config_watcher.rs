@@ -232,7 +232,7 @@ impl WatcherState {
     }
 }
 
-/// The folders watched for `sources`: the home (its shared entries may not exist yet, and a path
+/// The folders watched for `sources`: the home (its shared files may not exist yet, and a path
 /// that doesn't can't be watched), and the symlink targets outside it.
 fn watched_paths(sources: &HostAgentConfigSources) -> Vec<PathBuf> {
     std::iter::once(sources.home.clone()).chain(sources.linked.iter().cloned()).collect()

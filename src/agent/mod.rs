@@ -33,11 +33,11 @@ pub struct Mount {
 /// How a `Mount` is shared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Sharing {
-    /// Read-only, linked whole: a file, or a folder whose entries refer to each other.
+    /// Read-only, linked whole: a file, or a folder whose files refer to each other.
     ReadOnly,
-    /// A folder whose entries are each linked read-only; the sandbox can add its own beside them,
+    /// A folder whose files (and folders) are each linked read-only; the sandbox can add its own beside them,
     /// and its own win a name clash.
-    ReadOnlyEntries,
+    ReadOnlyPerFile,
     /// Read-write: the sandbox's writes reach the host. A folder, created on the host if missing (a
     /// mount source must exist). Not a file: a single-file mount breaks on a rename-save, and a
     /// missing path doesn't say which to create.

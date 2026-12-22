@@ -20,6 +20,9 @@ const CREDENTIALS_FILE: &str = ".credentials.json";
 /// In the sandbox's own config folder: the sandbox's own settings, layered by Claude over the host
 /// agent config's `settings.json` (`--settings`).
 const SANDBOX_SETTINGS_FILE: &str = "settings.sandbox.json";
+/// In the sandbox's own config folder: the sandbox's own plugins, one per child (a folder or `.zip`),
+/// loaded by Claude on top of the host's installed ones (`--plugin-dir`).
+const SANDBOX_PLUGINS_DIR: &str = "plugins.sandbox";
 /// Claude asks once whether to use a detected key, like on the host; the proxy sets the real one.
 const PLACEHOLDER_API_KEY: &str = "sk-ant-api03-proxy-managed";
 /// Shared read-only, from the host's `~/.claude`. Read-only because the host's Claude loads them too,
@@ -27,12 +30,12 @@ const PLACEHOLDER_API_KEY: &str = "sk-ant-api03-proxy-managed";
 /// agents, commands, skills and output styles are instructions. Writable, a prompt-injected agent could run code on
 /// the Mac, or steer the host's Claude.
 /// Not `~/.claude.json`, `history.jsonl`, `ide/`, …: host state, secrets, macOS binaries.
-/// Linked whole (`Sharing::ReadOnly`): files, which have no entries, and `plugins`, whose entries
-/// refer to each other (`installed_plugins.json`).
+/// Linked whole (`Sharing::ReadOnly`): files, and `plugins`, whose files refer to each other
+/// (`installed_plugins.json`).
 const READ_ONLY_WHOLE: [&str; 3] = ["CLAUDE.md", "settings.json", "plugins"];
-/// Linked per entry (`Sharing::ReadOnlyEntries`): folders whose entries stand alone, so the sandbox can
-/// add its own beside them.
-const READ_ONLY_PER_ENTRY: [&str; 5] = ["rules", "agents", "commands", "skills", "output-styles"];
+/// Linked per file (`Sharing::ReadOnlyPerFile`): folders whose files (or, in `skills`, folders) stand
+/// alone, so the sandbox can add its own beside them.
+const READ_ONLY_PER_FILE: [&str; 5] = ["rules", "agents", "commands", "skills", "output-styles"];
 /// Shared read-write, from the host's `~/.claude`: under it, only the workspace's own folder
 /// (`project_dir_name`), its sessions.
 const PROJECTS_DIR: &str = "projects";
@@ -115,7 +118,11 @@ impl AgentProvider for Claude {
                 format!(" -p {session} {}{settings} -- {}", quote(session_id), quote(prompt))
             }
         };
-        script.push_str(&format!("exec claude --dangerously-skip-permissions{args}"));
+        // The sandbox's own plugins, if it has the folder; checked here, in the container, where the
+        // config dir resolves. Before the session's arguments: a detached run's prompt ends the line.
+        let plugins = format!("\"{config_dir}/{SANDBOX_PLUGINS_DIR}\"");
+        script.push_str(&format!("if [ -d {plugins} ]; then set -- --plugin-dir {plugins}; fi\n"));
+        script.push_str(&format!("exec claude --dangerously-skip-permissions \"$@\"{args}"));
         Ok(script)
     }
 
@@ -146,7 +153,7 @@ impl AgentProvider for Claude {
         let shared = READ_ONLY_WHOLE
             .iter()
             .map(|name| (name, Sharing::ReadOnly))
-            .chain(READ_ONLY_PER_ENTRY.iter().map(|name| (name, Sharing::ReadOnlyEntries)));
+            .chain(READ_ONLY_PER_FILE.iter().map(|name| (name, Sharing::ReadOnlyPerFile)));
         let mut mounts: Vec<Mount> = shared
             .map(|(name, sharing)| Mount {
                 host: config_home.join(name),
@@ -499,22 +506,46 @@ mod tests {
             "mkdir -p \"{config_dir}\" && cat > \"{config_dir}/{CREDENTIALS_FILE}\" <<'EOF'\n"
         )));
         assert!(!script.contains("real-access"));
-        assert!(script.contains("\nEOF\nexec claude --dangerously-skip-permissions --session-id 's' --settings "));
+        assert!(script.contains("\nexec claude --dangerously-skip-permissions \"$@\" --session-id 's' --settings "));
     }
 
     #[test]
     fn without_credential_only_execs_claude() {
-        let script = new_session(Claude::new(None)).startup_script(&StartMode::Interactive, "s", None).unwrap();
-        assert!(script.starts_with(
-            "exec claude --dangerously-skip-permissions --session-id 's' --settings "
-        ));
+        let claude = new_session(Claude::new(None));
+        let script = claude.startup_script(&StartMode::Interactive, "s", None).unwrap();
+        let plugins = format!("\"{}/{SANDBOX_PLUGINS_DIR}\"", claude.config_dir_in_container());
+        assert!(script.starts_with(&format!(
+            "if [ -d {plugins} ]; then set -- --plugin-dir {plugins}; fi\nexec claude --dangerously-skip-permissions \"$@\" --session-id 's' --settings "
+        )));
+    }
+
+    #[test]
+    fn the_sandboxs_own_plugins_are_passed_only_if_it_has_the_folder() {
+        let config = tempfile::tempdir().unwrap();
+        let script = Claude::new(None).startup_script(&StartMode::Detached { prompt: "task" }, "s", None).unwrap();
+        // The script up to `exec`, then print the arguments Claude would get.
+        let probe = script.replace("exec claude --dangerously-skip-permissions", "printf '%s\\n'");
+        let run = |probe: &str| {
+            let output = std::process::Command::new("sh")
+                .args(["-c", probe])
+                .env("CLAUDE_CONFIG_DIR", config.path())
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert!(!run(&probe).contains("--plugin-dir"), "no folder: no --plugin-dir");
+        std::fs::create_dir(config.path().join(SANDBOX_PLUGINS_DIR)).unwrap();
+        let arguments = run(&probe);
+        let expected = format!("--plugin-dir\n{}/{SANDBOX_PLUGINS_DIR}\n-p\n", config.path().display());
+        assert!(arguments.starts_with(&expected), "the folder, before the detached run's arguments: {arguments}");
+        assert!(arguments.ends_with("--\ntask\n"));
     }
 
     #[test]
     fn mode_and_session_pick_claude_arguments() {
         let resuming = Claude::new(None);
         let interactive = resuming.startup_script(&StartMode::Interactive, "abc", None).unwrap();
-        assert!(interactive.contains("exec claude --dangerously-skip-permissions --resume 'abc' --settings "));
+        assert!(interactive.contains("exec claude --dangerously-skip-permissions \"$@\" --resume 'abc' --settings "));
         let detached = resuming.startup_script(&StartMode::Detached { prompt: "fix it's bug" }, "abc", None).unwrap();
         assert!(detached.ends_with(r"-p --resume 'abc' -- 'fix it'\''s bug'"));
         assert!(!detached.contains("--settings"), "no prompt hook for detached runs");
@@ -581,7 +612,7 @@ mod tests {
         let sharing = |name: &str| mounts.iter().find(|m| m.in_config_dir == Path::new(name)).unwrap().sharing;
         assert_eq!(sharing("settings.json"), Sharing::ReadOnly);
         assert_eq!(sharing("plugins"), Sharing::ReadOnly);
-        assert_eq!(sharing("skills"), Sharing::ReadOnlyEntries);
+        assert_eq!(sharing("skills"), Sharing::ReadOnlyPerFile);
         assert_eq!(mounts.iter().filter(|m| m.sharing != Sharing::ReadWrite).count(), 8);
         let project = mounts.iter().find(|m| m.sharing == Sharing::ReadWrite).unwrap();
         assert_eq!(project.host, host.join("projects/-Users-me-app"));

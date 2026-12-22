@@ -259,7 +259,7 @@ fn read_sandbox_settings(path: &Path) -> Result<Option<serde_json::Value>> {
 pub(crate) struct HostAgentConfigSources {
     /// Its recorded config home.
     pub(crate) home: PathBuf,
-    /// The shared entries in it whose contents the sync mirrors and links (not the read-write ones).
+    /// The shared files and folders in it that the sync mirrors and links (not the read-write ones).
     pub(crate) shared: Vec<PathBuf>,
     /// Where symlinks in them lead, outside the home: a change there isn't under the home.
     pub(crate) linked: Vec<PathBuf>,
@@ -573,14 +573,14 @@ fn link_host_agent_config(config: &Path, mounts: &[Mount]) -> Result<()> {
                 }
                 place_link(&link, &Path::new(CONTAINER_READ_WRITE_SETTINGS_DIR).join(&mount.in_config_dir))?
             }
-            Sharing::ReadOnlyEntries => link_entries(&link, mount)?,
+            Sharing::ReadOnlyPerFile => link_per_file(&link, mount)?,
         }
     }
     Ok(())
 }
 
-/// Link each of `mount`'s host entries into `folder`, and drop the links to entries gone from the host.
-fn link_entries(folder: &Path, mount: &Mount) -> Result<()> {
+/// Link each file (or folder) in `mount`'s host folder into `folder`, and drop the links to ones gone from the host.
+fn link_per_file(folder: &Path, mount: &Mount) -> Result<()> {
     match folder.symlink_metadata() {
         Ok(metadata) if metadata.is_dir() => {}
         // A file of the sandbox's own.
@@ -687,7 +687,7 @@ mod tests {
         };
         let mounts = [
             mount("CLAUDE.md", Sharing::ReadOnly),
-            mount("skills", Sharing::ReadOnlyEntries),
+            mount("skills", Sharing::ReadOnlyPerFile),
             mount("projects/-app", Sharing::ReadWrite),
         ];
         link_host_agent_config(config, &mounts)?;
