@@ -17,7 +17,7 @@ use http::Uri;
 
 use super::http::{read_request, respond};
 use super::write_executable;
-use crate::egress::Egress;
+use crate::daemon::egress_proxy::EgressProxy;
 use crate::sandbox::container::exec_piped;
 use crate::sandbox::registry;
 
@@ -51,7 +51,7 @@ const MIN_OPEN_INTERVAL: Duration = Duration::from_secs(1);
 const CALLBACK_FORWARD_DURATION: Duration = Duration::from_secs(300);
 
 /// Serve requests one at a time, so at most one is ever pending.
-pub(super) fn serve(bind: SocketAddr, egress: &Egress) {
+pub(super) fn serve(bind: SocketAddr, egress_proxy: &EgressProxy) {
     let listener = match TcpListener::bind(bind) {
         Ok(listener) => listener,
         Err(error) => return eprintln!("open-url: cannot listen on {bind}: {error}"),
@@ -60,7 +60,7 @@ pub(super) fn serve(bind: SocketAddr, egress: &Egress) {
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         // Only registered sandboxes.
-        let Some(sandbox_name) = stream.peer_addr().ok().and_then(|peer| egress.sandbox_of(peer.ip()))
+        let Some(sandbox_name) = stream.peer_addr().ok().and_then(|peer| egress_proxy.sandbox_of(peer.ip()))
         else {
             continue;
         };

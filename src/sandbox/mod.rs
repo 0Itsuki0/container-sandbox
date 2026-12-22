@@ -7,11 +7,13 @@
 //! - `lock`: one operation at a time per sandbox
 //! - `container`: Apple's `container` CLI
 //! - `mirror`: the read-only settings mirror
+//! - `network_policy`: which hosts a sandbox may reach (`--network`)
 
 pub mod sandbox_process;
 pub(crate) mod container;
 mod lock;
 mod mirror;
+mod network_policy;
 pub(crate) mod registry;
 pub(crate) mod setup;
 
@@ -24,7 +26,7 @@ use anyhow::{Context, bail, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::egress::NetworkPolicy;
+pub use network_policy::{NetworkAction, NetworkPolicy};
 
 /// A sandbox, as the registry records it (`registry/<name>.json`): what it is and how it's set up.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

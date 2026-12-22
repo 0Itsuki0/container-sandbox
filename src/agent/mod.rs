@@ -8,7 +8,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::egress::ServiceAuth;
+use crate::credential::ServiceAuth;
 use claude::Claude;
 
 /// How the agent runs. Follows how its container is started.

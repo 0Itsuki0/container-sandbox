@@ -19,7 +19,8 @@ use super::Sandbox;
 use super::registry;
 use super::{PortMapping, Volume, lock, mirror};
 use crate::agent::{self, AgentProvider, Mount, Sharing, StartMode};
-use crate::egress::{NetworkPolicy, PROXY_PORT, Subnet};
+use super::NetworkPolicy;
+use crate::daemon::{EGRESS_PROXY_PORT, Subnet};
 use crate::paths;
 use crate::shell::quote;
 
@@ -50,8 +51,8 @@ pub(crate) struct Workspace {
     pub(crate) config_home: PathBuf,
 }
 
-/// What the host provides inside every sandbox (the daemon's host listeners): passed in, so the
-/// sandbox doesn't depend on the daemon.
+/// What the host provides inside every sandbox: the daemon's host listeners' side of its container
+/// (`daemon::HostListeners`).
 pub(crate) trait HostServices {
     /// Write the helpers into the sandbox's `bin` dir, `bin` on the host.
     fn write_helpers(&self, bin: &Path) -> Result<()>;
@@ -370,12 +371,12 @@ fn create_container(sandbox: &Sandbox, image: &str, services: &dyn HostServices)
         std::fs::create_dir_all(dir)?;
     }
     let path = sandbox.workspace.display().to_string();
-    let proxy = format!("http://{gateway}:{PROXY_PORT}");
+    let egress_proxy = format!("http://{gateway}:{EGRESS_PROXY_PORT}");
     let env = [
-        format!("HTTPS_PROXY={proxy}"),
-        format!("HTTP_PROXY={proxy}"),
-        format!("https_proxy={proxy}"),
-        format!("http_proxy={proxy}"),
+        format!("HTTPS_PROXY={egress_proxy}"),
+        format!("HTTP_PROXY={egress_proxy}"),
+        format!("https_proxy={egress_proxy}"),
+        format!("http_proxy={egress_proxy}"),
         format!("NODE_EXTRA_CA_CERTS={CONTAINER_MOUNT_DIR}/{CA_CERT}"),
     ];
     let env = [env.to_vec(), services.container_env(gateway, &bin_dir_in_container())].concat();

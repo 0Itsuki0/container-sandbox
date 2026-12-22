@@ -4,7 +4,7 @@ use anyhow::ensure;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap::builder::PossibleValuesParser;
 use container_sandbox::agent;
-use container_sandbox::egress::NetworkPolicy;
+use container_sandbox::sandbox::NetworkPolicy;
 use container_sandbox::sandbox::{PortMapping, Volume};
 
 #[derive(Debug, Parser)]

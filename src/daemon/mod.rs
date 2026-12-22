@@ -7,11 +7,13 @@
 //! - `launchd`: the daemon's launchd job and socket
 //! - `host_listeners`: what sandboxes ask of the Mac (open-url, clipboard, file requests)
 //! - `port_relays`: a running sandbox's published ports
+//! - `egress_proxy`: the egress proxy every sandbox's traffic goes out through
 
 mod daemon_process;
 mod host_listeners;
 mod launchd;
 mod port_relays;
+mod egress_proxy;
 
 use std::path::PathBuf;
 
@@ -23,6 +25,7 @@ pub use daemon_process::{
     print_daemon_status, run, start_daemon, stop_daemon,
 };
 pub(crate) use host_listeners::HostListeners;
+pub(crate) use egress_proxy::{EGRESS_PROXY_PORT, Subnet};
 
 #[derive(Serialize, Deserialize)]
 pub enum DaemonRequest {

@@ -8,7 +8,7 @@ use std::thread;
 use super::http::{read_request, respond};
 use super::{quote_for_applescript, run_applescript};
 use crate::daemon::daemon_process::RunningSandboxes;
-use crate::egress::Egress;
+use crate::daemon::egress_proxy::EgressProxy;
 use crate::sandbox::sandbox_process;
 use crate::shell::quote;
 
@@ -17,14 +17,14 @@ pub(super) const PORT: u16 = 3132;
 /// The whole request, headers included: an exit code as text in the body.
 const MAX_REQUEST_BYTES: usize = 4 * 1024;
 
-pub(super) fn serve(bind: SocketAddr, egress: &Egress, running: &RunningSandboxes) {
+pub(super) fn serve(bind: SocketAddr, egress_proxy: &EgressProxy, running: &RunningSandboxes) {
     let listener = match TcpListener::bind(bind) {
         Ok(listener) => listener,
         Err(error) => return eprintln!("agent exits: cannot listen on {bind}: {error}"),
     };
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
-        let Some(sandbox_name) = stream.peer_addr().ok().and_then(|peer| egress.sandbox_of(peer.ip()))
+        let Some(sandbox_name) = stream.peer_addr().ok().and_then(|peer| egress_proxy.sandbox_of(peer.ip()))
         else {
             continue;
         };

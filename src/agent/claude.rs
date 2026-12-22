@@ -12,7 +12,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 
 use super::{AgentProvider, Mount, Sharing, StartMode};
-use crate::egress::{Body, BoxFuture, Credential, Secret, ServiceAuth, full_body};
+use crate::credential::{Body, BoxFuture, Credential, Secret, ServiceAuth, full_body};
 use crate::shell::quote;
 
 /// Claude's OAuth credentials, in its config dir.

@@ -20,7 +20,8 @@ use super::registry;
 use super::{PortMapping, Volume};
 use super::setup::{self, SettingsUpdate, Workspace};
 use crate::daemon::{self, DaemonRequest, DaemonResponse, HostListeners};
-use crate::egress::{Egress, NetworkPolicy};
+use super::NetworkPolicy;
+use crate::credential::keychain;
 use crate::{agent, paths};
 
 /// Like running the agent on the host: the shell's `ANTHROPIC_API_KEY` is offered, Claude asks to use it.
@@ -345,7 +346,7 @@ fn remove_sandbox(sandbox: &Sandbox) -> Result<()> {
     // Refused while a container refers to it: the container goes first.
     let _ = run_container(&["network", "delete", &network_name(&sandbox.name)]);
     if let Some(provider) = agent::get(&sandbox.agent, None) {
-        Egress::delete_credential(&sandbox.name, provider.as_ref())?;
+        keychain::delete_credential(&sandbox.name, provider.as_ref())?;
     }
     let _ = std::fs::remove_dir_all(paths::sandbox_dir(&sandbox.name)?);
     let _ = std::fs::remove_dir_all(paths::read_only_mirror_dir(&sandbox.name)?);

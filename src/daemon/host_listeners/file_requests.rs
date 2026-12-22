@@ -17,7 +17,7 @@ use serde::Deserialize;
 
 use super::http::{read_request, respond};
 use super::{DIALOG_TIMEOUT_SECONDS, quote_for_applescript, run_applescript_dialog, write_executable};
-use crate::egress::Egress;
+use crate::daemon::egress_proxy::EgressProxy;
 use crate::sandbox::registry;
 
 /// The listener's port.
@@ -51,14 +51,14 @@ const MAX_REQUEST_BYTES: usize = 4 << 20;
 const MAX_COPY_BYTES: u64 = 512 << 20;
 
 /// Serve requests one at a time: one dialog at a time.
-pub(super) fn serve(bind: SocketAddr, egress: &Egress) {
+pub(super) fn serve(bind: SocketAddr, egress_proxy: &EgressProxy) {
     let listener = match TcpListener::bind(bind) {
         Ok(listener) => listener,
         Err(error) => return eprintln!("file requests: cannot listen on {bind}: {error}"),
     };
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
-        let Some(sandbox_name) = stream.peer_addr().ok().and_then(|peer| egress.sandbox_of(peer.ip()))
+        let Some(sandbox_name) = stream.peer_addr().ok().and_then(|peer| egress_proxy.sandbox_of(peer.ip()))
         else {
             continue;
         };

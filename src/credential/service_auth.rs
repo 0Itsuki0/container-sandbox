@@ -1,14 +1,13 @@
 use std::convert::Infallible;
-use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::time::SystemTime;
 
 use anyhow::Result;
 use bytes::Bytes;
 use http::{Request, Response, Uri};
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
-use serde::{Deserialize, Serialize};
+
+use super::Credential;
 
 /// A request or response body passing through the proxy.
 pub type Body = BoxBody<Bytes, hyper::Error>;
@@ -43,29 +42,6 @@ pub trait ServiceAuth: Send + Sync {
     ) -> BoxFuture<'a, Result<(Response<Body>, Option<Credential>)>>;
 }
 
-/// A service's credential. Held on the host: the container only ever sees placeholders.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum Credential {
-    ApiKey(Secret),
-    OAuth {
-        access_token: Secret,
-        refresh_token: Secret,
-        expires_at: SystemTime,
-        scopes: Vec<String>,
-    },
-}
-
-/// A secret string. `Debug` never prints it.
-/// No plain `String`: `Credential` derives `Debug`, so with plain strings any `{:?}` of one (an
-/// error message, an `eprintln!` into `daemon.log`, a failing test) would print the real token.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub struct Secret(pub(crate) String);
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Secret(..)")
-    }
-}
 
 /// A body holding `bytes`.
 pub(crate) fn full_body(bytes: impl Into<Bytes>) -> Body {

@@ -20,7 +20,7 @@ use serde::Deserialize;
 
 use super::http::{read_request, respond};
 use super::{run_applescript, write_executable};
-use crate::egress::Egress;
+use crate::daemon::egress_proxy::EgressProxy;
 
 /// The listener's port.
 pub(super) const PORT: u16 = 3130;
@@ -94,7 +94,7 @@ pub(super) fn start_script_lines(gateway: Ipv4Addr) -> String {
 const MAX_REQUEST_BYTES: usize = 2 << 20;
 
 /// Serve requests one at a time.
-pub(super) fn serve(bind: SocketAddr, egress: &Egress) {
+pub(super) fn serve(bind: SocketAddr, egress_proxy: &EgressProxy) {
     let listener = match TcpListener::bind(bind) {
         Ok(listener) => listener,
         Err(error) => return eprintln!("clipboard: cannot listen on {bind}: {error}"),
@@ -102,7 +102,7 @@ pub(super) fn serve(bind: SocketAddr, egress: &Egress) {
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         // Only registered sandboxes.
-        if !stream.peer_addr().is_ok_and(|peer| egress.sandbox_of(peer.ip()).is_some()) {
+        if !stream.peer_addr().is_ok_and(|peer| egress_proxy.sandbox_of(peer.ip()).is_some()) {
             continue;
         }
         let request = match read_request(&mut stream, MAX_REQUEST_BYTES) {

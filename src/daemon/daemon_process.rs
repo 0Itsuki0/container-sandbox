@@ -17,7 +17,7 @@ use super::host_listeners::{self, HostListeners};
 use super::port_relays::{self, PortRelay};
 use super::{DaemonRequest, DaemonResponse, launchd};
 use crate::agent;
-use crate::egress::{Egress, PROXY_PORT};
+use super::egress_proxy::{EGRESS_PROXY_PORT, EgressProxy};
 use crate::paths;
 use crate::sandbox::PortMapping;
 use crate::sandbox::sandbox_process;
@@ -149,7 +149,7 @@ pub fn run() -> Result<()> {
     listener.set_nonblocking(true)?;
 
     let any = Ipv4Addr::UNSPECIFIED;
-    let egress = Arc::new(Egress::start(SocketAddr::from((any, PROXY_PORT)), host_listeners::ask_to_connect)?);
+    let egress_proxy = Arc::new(EgressProxy::start(SocketAddr::from((any, EGRESS_PROXY_PORT)), host_listeners::ask_to_connect)?);
     // No proxy routes and no Keychain reads here: a sandbox gets its route (and this daemon's CA)
     // when it's run.
     // Once, at start: sandboxes already running (this daemon replaced one) keep it up.
@@ -167,7 +167,7 @@ pub fn run() -> Result<()> {
         already_running.insert(sandbox.name, entry);
     }
     let running: Arc<RunningSandboxes> = Arc::new(Mutex::new(already_running));
-    host_listeners::start(&egress, &running);
+    host_listeners::start(&egress_proxy, &running);
     thread::spawn(|| {
         loop {
             thread::sleep(SETTINGS_SYNC);
@@ -179,7 +179,7 @@ pub fn run() -> Result<()> {
     let mut idle_since = Instant::now();
     loop {
         match listener.accept() {
-            Ok((connection, _)) => start_connection(&egress, &running, &open, connection)?,
+            Ok((connection, _)) => start_connection(&egress_proxy, &running, &open, connection)?,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(ACCEPT_POLL);
                 if *open.lock().unwrap() > 0 || !running.lock().unwrap().is_empty() {
@@ -199,7 +199,7 @@ pub fn run() -> Result<()> {
 
 /// Serve `connection` on its own thread, counted in `open` while it lasts.
 fn start_connection(
-    egress: &Arc<Egress>,
+    egress_proxy: &Arc<EgressProxy>,
     running: &Arc<RunningSandboxes>,
     open: &Arc<Mutex<usize>>,
     connection: UnixStream,
@@ -207,9 +207,9 @@ fn start_connection(
     // Accepted from a non-blocking listener: macOS hands it over non-blocking too.
     connection.set_nonblocking(false)?;
     *open.lock().unwrap() += 1;
-    let (egress, running, open) = (egress.clone(), running.clone(), open.clone());
+    let (egress_proxy, running, open) = (egress_proxy.clone(), running.clone(), open.clone());
     thread::spawn(move || {
-        if let Err(error) = serve_connection(&egress, &running, connection) {
+        if let Err(error) = serve_connection(&egress_proxy, &running, connection) {
             eprintln!("request failed: {error:#}");
         }
         *open.lock().unwrap() -= 1;
@@ -218,11 +218,11 @@ fn start_connection(
 }
 
 /// One request, its response, then wait until the CLI closes the connection.
-fn serve_connection(egress: &Egress, running: &RunningSandboxes, connection: UnixStream) -> Result<()> {
+fn serve_connection(egress_proxy: &EgressProxy, running: &RunningSandboxes, connection: UnixStream) -> Result<()> {
     let mut reader = BufReader::new(connection.try_clone()?);
     let mut line = String::new();
     reader.read_line(&mut line)?;
-    let response = match handle_request(egress, running, serde_json::from_str(&line)?) {
+    let response = match handle_request(egress_proxy, running, serde_json::from_str(&line)?) {
         Ok(response) => response,
         Err(error) => DaemonResponse::Error(format!("{error:#}")),
     };
@@ -233,7 +233,7 @@ fn serve_connection(egress: &Egress, running: &RunningSandboxes, connection: Uni
 }
 
 fn handle_request(
-    egress: &Egress,
+    egress_proxy: &EgressProxy,
     running: &RunningSandboxes,
     request: DaemonRequest,
 ) -> Result<DaemonResponse> {
@@ -248,12 +248,12 @@ fn handle_request(
                 detach_task.as_deref(),
                 remove_after_run,
                 &config_home,
-                egress.ca_cert_pem(),
+                egress_proxy.ca_cert_pem(),
                 &HostListeners,
             )?;
             // Its proxy route, with this run's credential.
-            egress.remove(&name);
-            egress.add(&name, prepared.subnet, vec![provider], prepared.network)?;
+            egress_proxy.remove(&name);
+            egress_proxy.add(&name, prepared.subnet, vec![provider], prepared.network)?;
             // A running one is still running its earlier start: this prepared none.
             if !prepared.running {
                 let port_relays = start_port_relays(&prepared.ports, &prepared.container_id)?;
@@ -277,7 +277,7 @@ fn handle_request(
             }
             let mut names = Vec::new();
             for sandbox in sandboxes {
-                forget(egress, running, &sandbox.name);
+                forget(egress_proxy, running, &sandbox.name);
                 if sandbox_process::stop_container_of(&sandbox.name)? {
                     names.push(sandbox.name);
                 }
@@ -285,7 +285,7 @@ fn handle_request(
             DaemonResponse::AllStopped { names }
         }
         DaemonRequest::Forget { name } => {
-            forget(egress, running, &name);
+            forget(egress_proxy, running, &name);
             DaemonResponse::Done
         }
     })
@@ -293,7 +293,7 @@ fn handle_request(
 
 /// Drop what this daemon holds of sandbox `name`: its proxy route and running entry (so its
 /// agent's exit, if reported while it's stopped, doesn't notify).
-fn forget(egress: &Egress, running: &RunningSandboxes, name: &str) {
+fn forget(egress_proxy: &EgressProxy, running: &RunningSandboxes, name: &str) {
     running.lock().unwrap().remove(name);
-    egress.remove(name);
+    egress_proxy.remove(name);
 }

@@ -1,6 +1,10 @@
-//! The proxy core: one proxy for all sandboxes. Each connection belongs to the sandbox whose subnet it
-//! comes from; it refuses what that sandbox's network policy denies, tunnels what none of its auths
-//! intercept, and runs their hooks on the rest.
+//! The egress proxy: one for all sandboxes, every sandbox's traffic out. Each connection belongs to the
+//! sandbox whose subnet it comes from; it refuses what that sandbox's network policy denies, tunnels
+//! what none of its auths intercept, and runs their hooks on the rest.
+//!
+//! - `ca`: the CA it intercepts with, made fresh each daemon run
+
+mod ca;
 
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -27,22 +31,32 @@ use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-use super::Egress;
-use super::ca::Ca;
-use super::keychain;
-use super::network_policy::{NetworkAction, NetworkPolicy};
-use super::service_auth::{Body, ServiceAuth, full_body};
+use ca::Ca;
+use crate::credential::{Body, ServiceAuth, full_body, keychain};
+use crate::sandbox::{NetworkAction, NetworkPolicy};
+
+/// The egress_proxy, on every sandbox network's gateway.
+pub(crate) const EGRESS_PROXY_PORT: u16 = 3128;
+
+/// A running egress_proxy. Dropping it stops the egress_proxy.
+pub(super) struct EgressProxy {
+    ca_pem: String,
+    state: Arc<ProxyState>,
+    shutdown: Option<oneshot::Sender<()>>,
+    serving_thread: Option<thread::JoinHandle<()>>,
+}
+
 
 /// Asks the user, on this Mac, whether sandbox `sandbox_name` may connect to `host` (a policy's
 /// `ask`). Blocks until answered.
-pub(crate) type AskToConnect = fn(sandbox_name: &str, host: &str) -> bool;
+pub(super) type AskToConnect = fn(sandbox_name: &str, host: &str) -> bool;
 
 
 /// An IPv4 subnet, e.g. `192.168.65.0/24`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Subnet {
-    pub(crate) network: Ipv4Addr,
-    pub(crate) prefix: u8,
+    network: Ipv4Addr,
+    prefix: u8,
 }
 
 impl FromStr for Subnet {
@@ -88,7 +102,7 @@ impl SandboxRoute {
 
 /// What every proxied connection shares: the sandboxes' routes, the CA it intercepts with, the
 /// connector for upstream TLS, the dialog for a policy's `ask`.
-pub(super) struct ProxyState {
+struct ProxyState {
     routes: RwLock<Vec<Arc<SandboxRoute>>>,
     ca: Ca,
     upstream_tls: TlsConnector,
@@ -102,10 +116,10 @@ impl ProxyState {
     }
 }
 
-impl Egress {
+impl EgressProxy {
     /// Start proxying on `bind` in a background thread. Serves no sandbox until [`Self::add`].
     /// `ask_to_connect`: for a policy's `ask`.
-    pub(crate) fn start(bind: SocketAddr, ask_to_connect: AskToConnect) -> Result<Self> {
+    pub(super) fn start(bind: SocketAddr, ask_to_connect: AskToConnect) -> Result<Self> {
         let ca = Ca::new()?;
         let ca_pem = ca.pem();
         let listener = std::net::TcpListener::bind(bind)?;
@@ -135,7 +149,7 @@ impl Egress {
 
     /// Serve connections from `subnet` as `sandbox_name`, with `auths`, as `network` allows.
     /// An auth without a credential gets the one Keychain kept from its last launch.
-    pub(crate) fn add(
+    pub(super) fn add(
         &self,
         sandbox_name: &str,
         subnet: Subnet,
@@ -161,28 +175,23 @@ impl Egress {
     }
 
     /// Stop serving `sandbox_name`.
-    pub(crate) fn remove(&self, sandbox_name: &str) {
+    pub(super) fn remove(&self, sandbox_name: &str) {
         let mut routes = self.state.routes.write().unwrap();
         routes.retain(|route| route.sandbox_name != sandbox_name);
     }
 
-    /// Delete `auth`'s credential kept for `sandbox_name`.
-    pub(crate) fn delete_credential(sandbox_name: &str, auth: &dyn ServiceAuth) -> Result<()> {
-        keychain::delete(&keychain::account(sandbox_name, auth.service()))
-    }
-
     /// The sandbox whose subnet `ip` is in.
-    pub(crate) fn sandbox_of(&self, ip: IpAddr) -> Option<String> {
+    pub(super) fn sandbox_of(&self, ip: IpAddr) -> Option<String> {
         self.state.route_for(ip).map(|route| route.sandbox_name.clone())
     }
 
     /// The CA certificate (PEM) the container must trust.
-    pub(crate) fn ca_cert_pem(&self) -> &str {
+    pub(super) fn ca_cert_pem(&self) -> &str {
         &self.ca_pem
     }
 }
 
-impl Drop for Egress {
+impl Drop for EgressProxy {
     fn drop(&mut self) {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());

@@ -29,24 +29,24 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use super::daemon_process::RunningSandboxes;
-use crate::egress::Egress;
+use super::egress_proxy::EgressProxy;
 use crate::sandbox::setup::HostServices;
 
 /// Start every listener, each on its own thread, on all interfaces: the sandbox networks' gateways.
 /// `running`: followed by the agent-exit listener.
-pub(super) fn start(egress: &Arc<Egress>, running: &Arc<RunningSandboxes>) {
+pub(super) fn start(egress_proxy: &Arc<EgressProxy>, running: &Arc<RunningSandboxes>) {
     let any = Ipv4Addr::UNSPECIFIED;
-    let listeners: [(u16, fn(SocketAddr, &Egress)); 3] = [
+    let listeners: [(u16, fn(SocketAddr, &EgressProxy)); 3] = [
         (open_url::PORT, open_url::serve),
         (clipboard::PORT, clipboard::serve),
         (file_requests::PORT, file_requests::serve),
     ];
     for (port, serve) in listeners {
-        let egress = egress.clone();
-        thread::spawn(move || serve(SocketAddr::from((any, port)), &egress));
+        let egress_proxy = egress_proxy.clone();
+        thread::spawn(move || serve(SocketAddr::from((any, port)), &egress_proxy));
     }
-    let (egress, running) = (egress.clone(), running.clone());
-    thread::spawn(move || agent_exits::serve(SocketAddr::from((any, agent_exits::PORT)), &egress, &running));
+    let (egress_proxy, running) = (egress_proxy.clone(), running.clone());
+    thread::spawn(move || agent_exits::serve(SocketAddr::from((any, agent_exits::PORT)), &egress_proxy, &running));
 }
 
 /// The listeners' side in every sandbox, for `sandbox::setup`.
