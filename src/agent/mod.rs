@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::credential::ServiceAuth;
 use claude::Claude;
@@ -53,8 +54,13 @@ pub trait AgentProvider: ServiceAuth {
     fn new_session_id(&self) -> String;
 
     /// The container's shell script: put the agent in its credential's auth mode, then exec it in
-    /// `mode`, in session `session_id` (new, if from `new_session_id`, else resumed).
-    fn startup_script(&self, mode: &StartMode, session_id: &str) -> String;
+    /// `mode`, in session `session_id` (new, if from `new_session_id`, else resumed), with
+    /// `sandbox_settings` (the sandbox's own, from `sandbox_settings_file`) layered over the host's.
+    fn startup_script(&self, mode: &StartMode, session_id: &str, sandbox_settings: Option<&Value>) -> Result<String>;
+
+    /// The file in the sandbox's own config folder holding the sandbox's own settings, which the
+    /// agent layers over the host agent config's; `None`: the agent has no such file.
+    fn sandbox_settings_file(&self) -> Option<&'static str>;
 
     /// The agent's config dir in the container: a shell expression, evaluated by `start.sh` in the
     /// container's environment, as the agent itself resolves it.

@@ -49,12 +49,16 @@ fn start_port_relays(ports: &[PortMapping], container_id: &str) -> Result<Vec<Po
     ports.iter().map(|mapping| port_relays::start(*mapping, container_id)).collect()
 }
 
-/// One CLI command's connection to the daemon, until `close_session`.
+/// One CLI command's connection to the daemon, from its request until the command is done
+/// (`close_session`). While it's open, the daemon counts it and doesn't exit for being idle: an
+/// attached `run` holds its session until the agent exits.
 pub struct Session {
     connection: UnixStream,
 }
 
-/// Send `request` over `connection`; returns the session and the daemon's response.
+/// Send a command's one `request` over `connection` (from `connect_to_daemon`) and read the daemon's
+/// one response. The connection stays open as the command's session. A response that's an error
+/// returns that error, the connection closed.
 pub fn open_session(mut connection: UnixStream, request: &DaemonRequest) -> Result<(Session, DaemonResponse)> {
     writeln!(connection, "{}", serde_json::to_string(request)?)?;
     let mut line = String::new();
@@ -65,20 +69,23 @@ pub fn open_session(mut connection: UnixStream, request: &DaemonRequest) -> Resu
     }
 }
 
-/// End the session. If the CLI is killed instead, the OS closes the connection.
+/// End a command's session: close its connection; the daemon stops counting it. If the CLI is killed
+/// instead, the OS closes the connection.
 pub fn close_session(session: Session) {
     let _ = session.connection.shutdown(Shutdown::Both);
 }
 
-/// Connect to the daemon. launchd starts it on the first connection;
-/// its job is registered first if it isn't, or if it points at another binary.
+/// A connection to the daemon, for a command that needs it (then `open_session`). If no daemon runs,
+/// connecting is what starts one: launchd listens on `daemon.sock` and starts the daemon for it (socket
+/// activation). The launchd job is registered first if it isn't, or if it points at another binary.
 pub fn connect_to_daemon() -> Result<UnixStream> {
     launchd::register_job()?;
     let socket = paths::daemon_socket()?;
     UnixStream::connect(&socket).with_context(|| format!("connecting to {}", socket.display()))
 }
 
-/// Start the daemon now, setting its job up first if needed.
+/// `daemon start`: have launchd start the daemon now, without connecting to it (`launchctl
+/// kickstart`); the job registered first if needed. Every other command starts it by connecting.
 pub fn start_daemon() -> Result<()> {
     if let Some(pid) = launchd::pid()? {
         println!("daemon already running (pid {pid})");

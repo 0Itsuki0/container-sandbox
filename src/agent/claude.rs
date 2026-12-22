@@ -3,7 +3,7 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use http::header::{
     ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, TRANSFER_ENCODING,
 };
@@ -17,6 +17,9 @@ use crate::shell::quote;
 
 /// Claude's OAuth credentials, in its config dir.
 const CREDENTIALS_FILE: &str = ".credentials.json";
+/// In the sandbox's own config folder: the sandbox's own settings, layered by Claude over the host
+/// agent config's `settings.json` (`--settings`).
+const SANDBOX_SETTINGS_FILE: &str = "settings.sandbox.json";
 /// Claude asks once whether to use a detected key, like on the host; the proxy sets the real one.
 const PLACEHOLDER_API_KEY: &str = "sk-ant-api03-proxy-managed";
 /// Shared read-only, from the host's `~/.claude`. Read-only because the host's Claude loads them too,
@@ -64,7 +67,7 @@ impl AgentProvider for Claude {
         uuid::Uuid::new_v4().to_string()
     }
 
-    fn startup_script(&self, mode: &StartMode, session_id: &str) -> String {
+    fn startup_script(&self, mode: &StartMode, session_id: &str, sandbox_settings: Option<&Value>) -> Result<String> {
         let config_dir = self.config_dir_in_container();
         let mut script = String::new();
         // Placeholders only, so writing them inline exposes nothing.
@@ -81,22 +84,41 @@ impl AgentProvider for Claude {
             }
             None => {}
         }
+        // One `--settings`, layered by Claude over the host agent config's `settings.json`: Claude
+        // reads only the last one given, so the sandbox's own settings and the prompt hook go together.
+        let mut settings = sandbox_settings.cloned().unwrap_or_else(|| json!({}));
+        let Some(fields) = settings.as_object_mut() else {
+            bail!("{SANDBOX_SETTINGS_FILE} must hold a JSON object");
+        };
         // Attached only: files dropped into the terminal, fetched from the Mac before the prompt runs.
-        // Inline, on top of the user's settings (theirs are a read-only mirror).
-        let command = r#""$CONTAINER_SANDBOX_FILE_REQUEST_HOOK""#;
-        let settings = json!({"hooks": {"UserPromptSubmit": [{"hooks": [
-            {"type": "command", "command": command, "timeout": 130}
-        ]}]}});
-        let hook = format!(" --settings {}", quote(&settings.to_string()));
+        if let StartMode::Interactive = mode {
+            let command = r#""$CONTAINER_SANDBOX_FILE_REQUEST_HOOK""#;
+            let hook = json!({"hooks": [{"type": "command", "command": command, "timeout": 130}]});
+            fields
+                .entry("hooks")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .with_context(|| format!("{SANDBOX_SETTINGS_FILE}: `hooks` must be an object"))?
+                .entry("UserPromptSubmit")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .with_context(|| format!("{SANDBOX_SETTINGS_FILE}: `hooks.UserPromptSubmit` must be an array"))?
+                .push(hook);
+        }
+        let settings = if fields.is_empty() { String::new() } else { format!(" --settings {}", quote(&settings.to_string())) };
         let session = if self.new_session.load(Ordering::Relaxed) { "--session-id" } else { "--resume" };
         let args = match mode {
-            StartMode::Interactive => format!(" {session} {}{hook}", quote(session_id)),
+            StartMode::Interactive => format!(" {session} {}{settings}", quote(session_id)),
             StartMode::Detached { prompt } => {
-                format!(" -p {session} {} -- {}", quote(session_id), quote(prompt))
+                format!(" -p {session} {}{settings} -- {}", quote(session_id), quote(prompt))
             }
         };
         script.push_str(&format!("exec claude --dangerously-skip-permissions{args}"));
-        script
+        Ok(script)
+    }
+
+    fn sandbox_settings_file(&self) -> Option<&'static str> {
+        Some(SANDBOX_SETTINGS_FILE)
     }
 
     /// As Claude resolves it. Left to the image: its own `~/.claude.json` sits next to it (with
@@ -458,7 +480,7 @@ mod tests {
 
     #[test]
     fn api_key_mode_exports_a_placeholder_key() {
-        let script = new_session(Claude::new(Some("real-key"))).startup_script(&StartMode::Interactive, "s");
+        let script = new_session(Claude::new(Some("real-key"))).startup_script(&StartMode::Interactive, "s", None).unwrap();
         assert!(script.starts_with(&format!(
             "export ANTHROPIC_API_KEY={PLACEHOLDER_API_KEY}\n"
         )));
@@ -469,7 +491,7 @@ mod tests {
     fn oauth_mode_writes_credentials_file_then_execs_claude() {
         let claude = new_session(Claude::new(None));
         claude.set_credential(oauth());
-        let script = claude.startup_script(&StartMode::Interactive, "s");
+        let script = claude.startup_script(&StartMode::Interactive, "s", None).unwrap();
         let config_dir = claude.config_dir_in_container();
         assert!(script.starts_with(&format!(
             "mkdir -p \"{config_dir}\" && cat > \"{config_dir}/{CREDENTIALS_FILE}\" <<'EOF'\n"
@@ -480,7 +502,7 @@ mod tests {
 
     #[test]
     fn without_credential_only_execs_claude() {
-        let script = new_session(Claude::new(None)).startup_script(&StartMode::Interactive, "s");
+        let script = new_session(Claude::new(None)).startup_script(&StartMode::Interactive, "s", None).unwrap();
         assert!(script.starts_with(
             "exec claude --dangerously-skip-permissions --session-id 's' --settings "
         ));
@@ -489,19 +511,19 @@ mod tests {
     #[test]
     fn mode_and_session_pick_claude_arguments() {
         let resuming = Claude::new(None);
-        let interactive = resuming.startup_script(&StartMode::Interactive, "abc");
+        let interactive = resuming.startup_script(&StartMode::Interactive, "abc", None).unwrap();
         assert!(interactive.contains("exec claude --dangerously-skip-permissions --resume 'abc' --settings "));
-        let detached = resuming.startup_script(&StartMode::Detached { prompt: "fix it's bug" }, "abc");
+        let detached = resuming.startup_script(&StartMode::Detached { prompt: "fix it's bug" }, "abc", None).unwrap();
         assert!(detached.ends_with(r"-p --resume 'abc' -- 'fix it'\''s bug'"));
         assert!(!detached.contains("--settings"), "no prompt hook for detached runs");
         let new = new_session(Claude::new(None));
-        let detached = new.startup_script(&StartMode::Detached { prompt: "task" }, "abc");
+        let detached = new.startup_script(&StartMode::Detached { prompt: "task" }, "abc", None).unwrap();
         assert!(detached.ends_with("-p --session-id 'abc' -- 'task'"));
     }
 
     #[test]
     fn attached_modes_register_the_prompt_hook() {
-        let script = new_session(Claude::new(None)).startup_script(&StartMode::Interactive, "s");
+        let script = new_session(Claude::new(None)).startup_script(&StartMode::Interactive, "s", None).unwrap();
         let output = std::process::Command::new("sh")
             .args(["-c", &format!("printf %s {}", script.split(" --settings ").nth(1).unwrap())])
             .output()
@@ -509,6 +531,36 @@ mod tests {
         let json: Value = serde_json::from_slice(&output.stdout).unwrap();
         let command = json["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"].as_str().unwrap();
         assert_eq!(command, r#""$CONTAINER_SANDBOX_FILE_REQUEST_HOOK""#);
+    }
+
+    /// The `--settings` JSON `script` passes Claude, as the shell would pass it.
+    fn settings_passed(script: &str) -> Value {
+        let quoted = script.split(" --settings ").nth(1).unwrap().split(" -- ").next().unwrap();
+        let output = std::process::Command::new("sh").args(["-c", &format!("printf %s {quoted}")]).output().unwrap();
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    #[test]
+    fn sandbox_settings_are_passed_with_the_prompt_hook() {
+        let own = json!({
+            "permissions": {"allow": ["Bash(npm test)"]},
+            "hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "own"}]}]}
+        });
+        let attached = settings_passed(&Claude::new(None).startup_script(&StartMode::Interactive, "s", Some(&own)).unwrap());
+        assert_eq!(attached["permissions"], own["permissions"]);
+        let prompt_hooks = attached["hooks"]["UserPromptSubmit"].as_array().unwrap();
+        assert_eq!(prompt_hooks[0], own["hooks"]["UserPromptSubmit"][0], "the sandbox's own hook kept");
+        assert_eq!(prompt_hooks[1]["hooks"][0]["command"], r#""$CONTAINER_SANDBOX_FILE_REQUEST_HOOK""#);
+        let detached = Claude::new(None).startup_script(&StartMode::Detached { prompt: "task" }, "s", Some(&own)).unwrap();
+        assert_eq!(settings_passed(&detached), own, "detached: the sandbox's own, no prompt hook");
+        assert!(detached.ends_with(" -- 'task'"));
+    }
+
+    #[test]
+    fn sandbox_settings_that_are_not_an_object_are_refused() {
+        let claude = Claude::new(None);
+        assert!(claude.startup_script(&StartMode::Interactive, "s", Some(&json!([1]))).is_err());
+        assert!(claude.startup_script(&StartMode::Interactive, "s", Some(&json!({"hooks": []}))).is_err());
     }
 
     #[test]

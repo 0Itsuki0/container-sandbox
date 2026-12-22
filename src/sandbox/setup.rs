@@ -169,7 +169,11 @@ pub(crate) fn prepare(
     let (subnet, gateway) = network_subnet_and_gateway(&network_name(name))?;
     let bin = bin_dir_in_container();
     let dir = paths::sandbox_dir(name)?;
-    std::fs::write(dir.join(AGENT_SCRIPT), provider.startup_script(&mode, &sandbox.session_id))?;
+    let sandbox_settings = match provider.sandbox_settings_file() {
+        Some(file) => read_sandbox_settings(&agent_config_dir(&sandbox)?.join(file))?,
+        None => None,
+    };
+    std::fs::write(dir.join(AGENT_SCRIPT), provider.startup_script(&mode, &sandbox.session_id, sandbox_settings.as_ref())?)?;
     let volume_ownership: String = sandbox.volumes.iter().filter_map(Volume::ownership_line).collect();
     let start_script = format!(
         "export PATH={bin}:$PATH\n{volume_ownership}{}{}{}",
@@ -240,6 +244,15 @@ pub(crate) fn update(name: &str, changes: SettingsUpdate, services: &dyn HostSer
     }
     registry::add(sandbox)?;
     Ok(rebuild)
+}
+
+/// The sandbox's own settings at `path` (`AgentProvider::sandbox_settings_file`), if it has any.
+fn read_sandbox_settings(path: &Path) -> Result<Option<serde_json::Value>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).with_context(|| format!("{} isn't valid JSON", path.display()))?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
 }
 
 /// What a sandbox's host agent config sync reads from the Mac, for the daemon's watcher.
