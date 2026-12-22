@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="728" viewBox="0 0 1200 728" font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#444"/>
+    </marker>
+    <style>
+      .region { fill: #f7f7f8; stroke: #c9c9cf; stroke-width: 1.5; }
+      .region-label { font-size: 15px; font-weight: 700; fill: #333; }
+      .column-label { font-size: 12px; font-weight: 600; fill: #555; }
+      .box { stroke-width: 1.4; }
+      .mac { fill: #eef2ee; stroke: #7f9f7f; }
+      .store { fill: #fff4e5; stroke: #e0a14a; }
+      .sandbox { fill: #eafaf1; stroke: #4fae7b; }
+      .sandbox-inner { fill: #ffffff; stroke: #4fae7b; }
+      .title { font-size: 13px; font-weight: 700; fill: #222; }
+      .text { font-size: 12px; fill: #333; }
+      .what { font-size: 12px; font-weight: 600; fill: #222; }
+      .small { font-size: 11px; fill: #555; }
+      .edge { stroke: #444; stroke-width: 1.4; fill: none; marker-end: url(#arrow); }
+      .edge-dashed { stroke: #444; stroke-width: 1.4; fill: none; stroke-dasharray: 5 4; marker-end: url(#arrow); }
+      .edge-join { stroke: #444; stroke-width: 1.4; fill: none; stroke-dasharray: 5 4; }
+      .edge-label { font-size: 11px; fill: #444; }
+      .sync { font-size: 11px; font-weight: 600; fill: #b5651d; }
+    </style>
+  </defs>
+
+  <text class="column-label" x="16" y="22">Claude example</text>
+  <g transform="translate(0,28)">
+  <!-- Regions -->
+  <rect class="region" x="16" y="16" width="724" height="668" rx="14"/>
+  <text class="region-label" x="32" y="40">This Mac</text>
+  <text class="column-label" x="32" y="62">the agent's config home (~/.claude)</text>
+  <text class="column-label" x="356" y="62">what container-sandbox keeps for the sandbox</text>
+  <text class="column-label" x="356" y="77">(Application Support)</text>
+
+  <rect class="region" x="800" y="16" width="384" height="668" rx="14"/>
+  <text class="region-label" x="816" y="40">The sandbox</text>
+  <text class="column-label" x="816" y="62">what the agent sees in the container</text>
+
+  <!-- Row 1: shared, read-only: copied, then mounted -->
+  <rect class="box mac" x="32" y="90" width="270" height="96" rx="8"/>
+  <text class="title" x="46" y="112">Shared, read-only</text>
+  <text class="text" x="46" y="132">whole: CLAUDE.md, settings.json, plugins/</text>
+  <text class="text" x="46" y="152">per file: rules/, agents/, commands/,</text>
+  <text class="text" x="46" y="170">output-styles/, skills/ (per folder)</text>
+
+  <rect class="box store" x="356" y="90" width="368" height="96" rx="8"/>
+  <text class="title" x="370" y="112">read-only-mirror/&lt;name&gt;/</text>
+  <text class="text" x="370" y="132">a copy of the shared read-only files</text>
+  <text class="sync" x="370" y="152">kept in sync: the daemon watches the config home</text>
+  <text class="small" x="370" y="170">and updates the copy ~0.4 s after a change</text>
+
+  <rect class="box sandbox-inner" x="816" y="90" width="352" height="96" rx="8"/>
+  <text class="title" x="830" y="112">/mnt/container-sandbox-settings/</text>
+  <text class="text" x="830" y="132">the copy, read-only</text>
+
+  <path class="edge" d="M302,138 H356"/>
+  <text class="edge-label" x="308" y="130">copied</text>
+  <path class="edge" d="M724,138 H816"/>
+  <text class="edge-label" x="746" y="130">mounted</text>
+
+  <!-- Row 2: the sandbox's own config folder = the agent's ~/.claude -->
+  <rect class="box store" x="356" y="226" width="368" height="266" rx="8"/>
+  <text class="title" x="370" y="248">sandbox-settings/&lt;name&gt;/claude/</text>
+  <text class="text" x="370" y="270">the sandbox's own files: settings.sandbox.json,</text>
+  <text class="text" x="370" y="288">its own skills and rules, plans, history.jsonl,</text>
+  <text class="text" x="370" y="306">sessions/, …; its own plugins: plugins.sandbox/</text>
+  <text class="text" x="370" y="332">+ settings symlinks, placed by the daemon:</text>
+  <text class="small" x="370" y="350">one per whole file or folder (CLAUDE.md, settings.json,</text>
+  <text class="small" x="370" y="366">plugins/), one per file in rules/, skills/, …, and one</text>
+  <text class="small" x="370" y="382">for projects/&lt;ws&gt;; they point at container paths,</text>
+  <text class="small" x="370" y="398">so they resolve only in the container</text>
+
+  <rect class="box sandbox" x="816" y="226" width="352" height="266" rx="8"/>
+  <text class="title" x="830" y="248">~/.claude, the agent's config dir</text>
+  <text class="small" x="830" y="266">a symlink to /mnt/container-sandbox-config</text>
+  <text class="what" x="830" y="292">CLAUDE.md</text>
+  <text class="small" x="830" y="307">the Mac's, exactly (symlink, read-only)</text>
+  <text class="what" x="830" y="331">the plugins</text>
+  <text class="small" x="830" y="346">the Mac's installed plugins/ (symlink), and its own</text>
+  <text class="small" x="830" y="360">plugins.sandbox/ loaded on top by Claude (--plugin-dir)</text>
+  <text class="what" x="830" y="384">rules/, agents/, skills/, …</text>
+  <text class="small" x="830" y="399">the Mac's files (symlinks) beside its own</text>
+  <text class="what" x="830" y="423">the settings</text>
+  <text class="small" x="830" y="438">the Mac's settings.json (symlink), with its own</text>
+  <text class="small" x="830" y="452">settings.sandbox.json layered over it by Claude</text>
+  <text class="what" x="830" y="478">projects/&lt;ws&gt;</text>
+  <text class="small" x="930" y="478">the Mac's folder, read-write</text>
+
+  <path class="edge" d="M724,300 H816"/>
+  <text class="edge-label" x="746" y="292">mounted</text>
+  <text class="small" x="746" y="314">the same</text>
+  <text class="small" x="746" y="327">files</text>
+
+  <!-- settings symlinks, in the container -->
+  <path class="edge-dashed" d="M1152,427 V186"/>
+  <path class="edge-join" d="M1120,300 H1152"/>
+  <path class="edge-join" d="M1132,339 H1152"/>
+  <path class="edge-join" d="M1120,392 H1152"/>
+  <path class="edge-join" d="M1120,427 H1152"/>
+  <text class="edge-label" x="1090" y="212">symlinks</text>
+  <path class="edge-dashed" d="M1110,474 H1152 V532"/>
+  <text class="edge-label" x="1098" y="516">symlink</text>
+
+  <!-- Row 3: shared, read-write: the project's sessions -->
+  <rect class="box mac" x="32" y="532" width="270" height="96" rx="8"/>
+  <text class="title" x="46" y="554">Shared, read-write</text>
+  <text class="text" x="46" y="574">projects/&lt;ws&gt;/</text>
+  <text class="small" x="46" y="592">the project's sessions: a session started</text>
+  <text class="small" x="46" y="608">on one side continues on the other</text>
+
+  <rect class="box store" x="356" y="532" width="368" height="96" rx="8"/>
+  <text class="title" x="370" y="554">mount-sources/&lt;name&gt;/projects/&lt;ws&gt;</text>
+  <text class="text" x="370" y="574">a symlink to the Mac's projects/&lt;ws&gt;/,</text>
+  <text class="text" x="370" y="592">repointed before each start</text>
+  <text class="small" x="370" y="610">no sync: the same files</text>
+
+  <rect class="box sandbox-inner" x="816" y="532" width="352" height="96" rx="8"/>
+  <text class="title" x="830" y="554">/mnt/container-sandbox-read-write-</text>
+  <text class="title" x="830" y="570">settings/projects/&lt;ws&gt;</text>
+  <text class="text" x="830" y="592">the Mac's project folder, read-write</text>
+
+  <path class="edge-dashed" d="M356,580 H302"/>
+  <text class="edge-label" x="306" y="572">points at</text>
+  <path class="edge" d="M724,580 H816"/>
+  <text class="edge-label" x="746" y="572">mounted</text>
+
+  <!-- not shared -->
+  <text class="small" x="32" y="654">Not shared: the rest of ~/.claude (history.jsonl, sessions/, todos/, …); the sandbox's own are in sandbox-settings/&lt;name&gt;/claude/.</text>
+  <text class="small" x="32" y="670">~/.claude.json, outside the config dir: the container keeps its own.</text>
+  </g>
+</svg>

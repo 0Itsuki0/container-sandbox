@@ -17,37 +17,9 @@
 - use kit images directly, for example: `docker.io/sbx/claude:latest`
     - https://hub.docker.com/u/sbx
     - reason: no manual version management, holding a different docker file for each agent to support
-- egress for handling credentials (generic logic, specific client), networks.
-    - agent login, ex: anthropic.com (for endpoints and specification examples: https://github.com/docker/sandbox-kit-spec/tree/main/examples).
-    ```yaml
-    - type: com.docker.sandbox/credential@1
-        name: Anthropic access
-        optional: true
-        description: Anthropic API access (API key or claude.ai OAuth)
-        config:
-        service: anthropic
-        phase: runtime
-        apiKey:
-            name: ANTHROPIC_API_KEY
-            inject:
-            - {domain: api.anthropic.com, header: x-api-key, format: "%s"}
-            - {domain: mcp-proxy.anthropic.com, header: x-api-key, format: "%s"}
-        oauth:
-            tokenEndpoint: {host: platform.claude.com, path: /v1/oauth/token}
-            sentinels:
-            accessToken: sk-ant-oat01-proxy-managed
-            refreshToken: sk-ant-ort01-proxy-managed
-            credentialFile:
-            path: ~/.claude/.credentials.json
-            structure:
-                claudeAiOauth:
-                accessToken: "{{.AccessToken}}"
-                refreshToken: "{{.RefreshToken}}"
-                expiresAt: "{{.ExpiresAt}}"
-                scopes: "{{.Scopes}}"
-                primaryApiKey: "{{.PrimaryApiKey}}"
-    ```
-    - other ones such as github?
+- egress for handling credentials (generic logic, specific client) and networks policy.
+    - agent login, ex: anthropic.com (for endpoints and specification examples: https://github.com/docker/sandbox-kit-spec/tree/main/examples),
+    - other ones such as github
     - The container's credential file is a placeholder just like sbx, ex: `~/.claude/.credentials.json`, except for the `expiresAt` field, the `expiresAt`  will be the *real* expiry.
         - Reason: Using the real `expiresAt` and letting Claude trigger the token refresh.
         - Flow:
@@ -58,19 +30,7 @@
         - Advantages:
             - One refresher. Only the gateway calls the token endpoint, and only when Claude asks. Nothing refreshes on a separate timer.
             - Accurate state. Claude's own expiry handling stays correct, with no fake values.
-        - What this needs in the gateway, beyond header injection (one handler is enough to handle both login and refresh)
-            - initial login:
-                1. /login in the container. You open the URL (pasting it, or via a forwarder) and paste the code back.
-                2. Claude POSTs the code to platform.claude.com/v1/oauth/token.
-                3. The gateway intercepts the response, stores the real access and refresh tokens in credsd, and returns placeholders with the real expires_in.
-                4. Claude writes its .credentials.json with placeholders and the real expiry.
-                5. Later refreshes take the same path, as in the earlier flow.
-            - refresh:
-                1. Request body rewrite on the token endpoint: placeholder refresh token → real one.
-                2. Response body rewrite: real tokens → placeholders, with expiry passed through.
-                3. Write-back: store the new real tokens in credsd.
-        - attention point (but doesn't apply in this case): if your host Claude uses the same login, the two can invalidate each other when refresh tokens rotate. Why it doesn't apply? I don't even know where are the oauth credentials stored in my host machine so the user will have to run the `/login` command in the sandbox anyway, just like `sbx`.
-    - for secret.ref, use `credsd://` or a [secret-source.<scheme>] table
+        - attention point (but doesn't apply in this case): if the host Claude uses the same login, the two can invalidate each other when refresh tokens rotate. Why it doesn't apply? I don't even know where are the oauth credentials stored in my host machine (mac stores those in keychain) so the user will have to run the `/login` command in the sandbox anyway, just like `sbx`.
 
 
 ## Different Trials
@@ -83,7 +43,7 @@ No additional configuration / customization
 
 - Host path: directory running the sandbox; Inside the sandbox: same path, access: read/write
 - root skills folder; inside the sandbox: `/home/agent/.claude/skills`, access: ready only. However this is NOT the host skills, it is purely empty. Specifically, *nothing from the host ~/.claude was inherited.*
-- The sandbox is in *direct mode*, aka: when Claude edit or commit in the project folder, the change shows up on your Mac right away.  (implemented with `virtiofs`)
+- The sandbox is in *direct mode*, aka: when Claude edit or commit in the project folder, the change shows up on your Mac right away. (implemented with `virtiofs`)
 - The folder above it (/Users/itsuki/Desktop) is an empty placeholder that holds only container-sandbox. Claude can't see your other
 Desktop files, your home folder, ~/.ssh, or other projects.
 - The host's DNS settings (/etc/resolv.conf) are also passed in read-only, but that's a setting, not files.
@@ -92,20 +52,15 @@ Desktop files, your home folder, ~/.ssh, or other projects.
 - All outbound traffic goes through a proxy on the host (gateway.docker.internal:3128). With no extra configuration, it currently lets everything Claude tried through
 - Services on Mac are reachable through host.docker.internal, if the network policy allows the port.
 
-**Important: Credential Handling**
-
-Even though the login is run with the `/login` command, `.credentials.json` only holds placeholder tokens, and the proxy swaps in the real ones on each request.
-
 3. Starting Docker containers: yes
 
 - The Docker engine (v29.10.2) runs inside the sandbox, not on your Mac's Docker. Its images and data live on the sandbox's own
 disk, and docker ps here won't show your host's containers.
-- Bind mounts (-v) can only reach what the sandbox can see. Mounting /Users/itsuki/Desktop showed just container-sandbox, so
-containers can't reach the rest of your Mac either.
+- Bind mounts (-v) can only reach what the sandbox can see. Mounting /Users/itsuki/Desktop showed just container-sandbox, so containers can't reach the rest of your Mac either.
 - To reach a container's port from your Mac, you'd need to publish it with sbx port publish my-sandbox <port>:<port>.
 
 
-### With Kit image
+### With Container + Kit image
 
 Base command using kit image: `container run -it --rm docker.io/sbx/claude:latest`
 
@@ -118,13 +73,10 @@ Base command using kit image: `container run -it --rm docker.io/sbx/claude:lates
 
 2. Network: full internet access
 
-- The VM sits on 192.168.65.0/24 and routes out through 192.168.65.1. That looks like Docker Desktop's network, so it probably reaches the
-internet through mac host.
-- didn't see any filtering. These all responded: github.com, api.github.com, pypi.org, registry.npmjs.org, google.com, example.com and
-Docker Hub. Docker Hub's 401 just means it wanted a login, which is normal, and the image pull itself worked.
+- The VM sits on 192.xxxxx/24 and routes out through 192.xxxxx (the default route), the host then passes the packets on to the internet.
+- didn't see any filtering. These all responded: github.com, api.github.com, pypi.org, registry.npmjs.org, google.com, example.com and Docker Hub. Docker Hub's 401 just means it wanted a login, which is normal, and the image pull itself worked.
 - GitHub over HTTPS works for public repos; git ls-remote succeeded.
-- GitHub over SSH connects but has no key: it answers "Permission denied (publickey)". No GitHub token or Docker login is set up either, so
-private repos and pushing won't work until you add credentials.
+- GitHub over SSH connects but has no key: it answers "Permission denied (publickey)". No GitHub token or Docker login is set up either, so private repos and pushing won't work until user add credentials.
 
 3. Docker: no, not in practice
 
@@ -133,36 +85,9 @@ private repos and pushing won't work until you add credentials.
     - With default settings it failed to start because it isn't allowed to change firewall (iptables) rules.
     - With Docker's networking turned off, the daemon started and pulled hello-world. It then failed to unpack the image because it isn't
     allowed to mount filesystems.
-- The cause is that even sudo here lacks the admin and network-admin permissions (Linux "capabilities") that Docker needs. It's the standard
-restricted set a normal container gets. That means no container can start. To run containers, the sandbox would need either your host's Docker socket passed in or extra permissions. Check your sandbox kit's settings for a Docker-access option. Be aware that sharing the host's Docker socket effectively gives the sandbox root access to your host.
+- The cause is that even sudo here lacks the admin and network-admin permissions (Linux "capabilities") that Docker needs. It's the standard restricted set a normal container gets. That means no container can start. To run containers, the sandbox would need either your host's Docker socket passed in or extra permissions. Check your sandbox kit's settings for a Docker-access option. Be aware that sharing the host's Docker socket effectively gives the sandbox root access to your host.
 
-
-### With base image
-
-Base command using base image: `container run -it --rm docker/sandbox-templates:claude-code`
-
-(or the *new* template: `container run -it --rm  dhi.io/sbx-templates:claude-code-docker`. Docker calls it new but it is as stale as the one above. kit seems to be the only source that provides up-to-date (or almost) ones.)
-
-1. Host files: none visible
-
-- This is a microVM, not a plain container. It runs its own Linux kernel (6.12.28, arm64), boots from virtio disks, and has no /.dockerenv.
-Process 1 is just tini → claude.
-- The only filesystem is one 504 GB virtual disk (/dev/vdb) mounted at /. There are no bind mounts, and /mnt, /media and /host are empty or don't exist. No path leading to your Mac or PC's files.
-- /home/agent/workspace is empty. No project folder was mounted or synced in, because you started it "without any additional configuration." If you start the sandbox with a workspace path, that folder should show up here.
-- Inside the VM ClaudeCode have full access: Claude is the user agent, can use sudo without a password, and is in the docker group.
-
-2. Network: full outbound internet
-- no proxy restricting traffic. DNS goes through 192.168.65.1, which is Docker Desktop's host gateway.
-- git and gh are installed, but no GitHub credentials (gh auth status says not logged in).
-
-3. Starting Docker containers: not right now
-
-- The docker command-line tool (v29.9.2) is installed and Claude is in the docker group.
-- But no Docker daemon is running and there's no /var/run/docker.sock. The daemon program (dockerd) isn't installed either. docker run
-fails, and Claude couldn't start a daemon with sudo.
-- To get container support, either start the sandbox with Docker-in-sandbox or socket access turned on, or let Claude install
-docker.io/containerd with sudo apt and run a daemon inside the VM. Since Claude is root in a VM with its own kernel, that would probably work.
-
+*base image (docker/sandbox-templates:claude-code) is pretty much the same. except for the following*
 
 | What differs | `docker.io/sbx/claude:latest` | `docker/sandbox-templates:claude-code` |
 |---|---|---|
@@ -171,7 +96,7 @@ docker.io/containerd with sudo apt and run a daemon inside the VM. Since Claude 
 | `sbx` configuration | Includes files that `sbx` reads when it creates a sandbox | Standard agent image |
 
 
-### Credential handling difference
+### Credential handling difference between sbx and container
 
 Behavior when running `/login`:
 - sbx: Open the webpage directly on the host machine and we authorize (exact same behavior as if we were running it directly in the host)
@@ -186,64 +111,27 @@ Two capabilities causing this:
 - `credential@1`: OAuth through the proxy
 
 To reproduce this
-- Opening URLs: set `BROWSER` (an env) in the container to a small script that sends the URL to a listener on your host, which runs open
-"$url". (Claude might not be using `xdg-open` instead so install the script under both name space)
-    - Browser:
+- Opening URLs: set `BROWSER` (an env) in the container to a small script that sends the URL to a listener on your host, which runs open "$url". (Claude might be using `xdg-open` instead so install the script under both name space)
+- Credentials: run an egress proxy that intercepts TLS (mitmproxy, for example), with its CA trusted in the container. It would capture the real tokens from `platform.claude.com/v1/oauth/token`, give the container placeholder tokens, and swap them back on requests to `api.anthropic.com`.
 
-    ```bash
-    docker run -it -e BROWSER=/usr/local/bin/host-open my-image     # at run time
-    ```
-    or
-    ```Dockerfile
-    ENV BROWSER=/usr/local/bin/host-open                            # baked into the image
-    ```
-    - xdg-open: Script inside the container (/usr/local/bin/host-open, also copied or symlinked as /usr/local/bin/xdg-open) and listener on the mac side.
-        - script
+### difference between sbx and direct running from host
 
-        ```bash
-        #!/bin/sh
-        curl -s --max-time 5 --data-binary "$1" http://host.docker.internal:8899/ >/dev/null || echo "Open this URL: $1"
-        ```
+- Host claude setting (md, skills, agents) not reflected
+- highlight, opened file not reflect to the sandboxed claude
+    - How it works on host: the VS Code or JetBrains extension starts a small local WebSocket server and writes a lock file to ~/.claude/ide/<port>.lock with the port and an auth token. Claude Code reads that file, connects to localhost:<port>, and the editor sends it the active file, the selection and diagnostics.
+    - Why that breaks in the sandbox:
+        - No lock file. The sandbox's ~/.claude is its own folder, not your Mac's, and it has no ide/ directory. Claude Code can't even tell an editor is running.
+        - Different localhost. localhost here is the VM, not your Mac. Even with the lock file, Claude Code would have to reach the port through host.docker.internal. The extension may only listen on the Mac's own loopback, and the network policy would have to allow that port.
+        - Only the project folder is shared, so Claude Code couldn't learn anything from the editor's state files either.
+    - One possible solution (not tried)
+        - mount only ~/.claude/ide (read-only is fine), plus
+        - a small script that reads each *.lock and starts socat TCP-LISTEN:<port>,fork TCP:host.docker.internal:<port>, plus
+        - a network policy rule allowing those ports.
+        - Do NOT mount the whole `~/.claude` because
+            - The real credentials (.credentials.json) would sit in the sandbox, which undoes the proxy protection from before.
 
-        - mac listener:
 
-        ```py
-        # host_open.py — run with: python3 host_open.py
-        import subprocess
-        from http.server import BaseHTTPRequestHandler, HTTPServer
-
-        def do_POST(self):
-            url = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode().strip()
-            subprocess.run(["open", url])
-            self.send_response(204)
-            self.end_headers()
-        ```
-
-- Credentials: run an egress proxy that intercepts TLS (mitmproxy, for example), with its CA trusted in the container. It would
-capture the real tokens from `platform.claude.com/v1/oauth/token`, give the container placeholder tokens, and swap them back on
-requests to `api.anthropic.com`. This is the hard part, and you'd also need to handle token refresh.
-
-### difference between sbx and direct ruining from host
-
-#### highlight, opened file not reflect to the sandboxed claude
-- How it works on host: the VS Code or JetBrains extension starts a small local WebSocket server and writes a lock file to ~/.claude/ide/<port>.lock with the port and an auth token. Claude Code reads that file, connects to localhost:<port>, and the editor sends it the active file, the selection and diagnostics.
-- Why that breaks in the sandbox:
-    - No lock file. The sandbox's ~/.claude is its own folder, not your Mac's, and it has no ide/ directory. Claude Code can't even tell an editor is running.
-    - Different localhost. localhost here is the VM, not your Mac. Even with the lock file, Claude Code would have to reach the port through host.docker.internal. The extension may only listen on the Mac's own loopback, and the network policy would have to allow that port.
-    - Only the project folder is shared, so Claude Code couldn't learn anything from the editor's state files either.
-
-One possible solution (not tried)
-- mount only ~/.claude/ide (read-only is fine), plus
-- a small script that reads each *.lock and starts socat TCP-LISTEN:<port>,fork TCP:host.docker.internal:<port>, plus
-- a network policy rule allowing those ports.
-
-Do NOT mount the whole `~/.claude` because
-- The real credentials (.credentials.json) would sit in the sandbox, which undoes the proxy protection from before.
-- The sandbox's settings (bypass permissions, sbx-claude-hook hooks, status line) would be replaced by the host settings. Hooks
-that point to macOS paths or binaries wouldn't run on this Linux VM.
-- The Mac's Claude Code and this one would share history, sessions and state while both running.
-
-## Q&A
+## Other Questions
 
 ### Apple container's [SandboxSnapshot](https://github.com/apple/container/blob/main/Sources/Services/Runtime/RuntimeClient/SandboxSnapshot.swift)
 
@@ -256,11 +144,14 @@ macOS host
         └─ container(s) = Linux processes with their own root filesystem
 ```
 
+Current implementations of SandboxSnapshot limits one container per snapshot,
+which means we can simply run the agent in a container to mirror docker's one sandbox = one vm set up.
+
+[Docker sandbox vs Apple container](#docker-sandbox-vs-apple-container)
 
 ### Modify Container's source vs a separate tool
 
 Conclusion: No need to modify the container source *unless* I need something the runtime doesn't offer yet, such as a new isolation or policy control at the VM or network level.
-
 
 1. Build on top as a separate tool. Specifically, by call the container CLI (container run, exec, stop, rm, and so on) from my tool. This works much like a Docker-based sandbox that runs docker run underneath.
     - another approach will be to link the swift library, but didn't see much of a benefit of taking this approach right now.
@@ -288,26 +179,16 @@ Pre: Docker sandbox run its own microVM instead of just a docker container.
 | Status | Experimental (one practitioner's post says Linux only gets the older container-based sandboxes so far) | — |
 
 
-*1: Why not adding `container`: `container` is macOS, and the image we will be using is going to be Linux. So if the agent wants to start a container, build an image within the sandbox, it has to use Docker or Podman.
-
-
-Sources:
-- [Why MicroVMs: The Architecture Behind Docker Sandboxes](https://www.docker.com/blog/why-microvms-the-architecture-behind-docker-sandboxes/)
-- [Docker Sandboxes vs. Containers: Choosing the Right Isolation for AI Agents](https://www.docker.com/blog/docker-sandboxes-vs-containers/)
-- [Docker Sandboxes OnePager](https://www.docker.com/guide/Docker-Sandboxes-OnePager/)
-- [Comparing sandboxing approaches for AI agents](https://www.docker.com/blog/comparing-sandboxing-approaches-ai-agents/)
-
 ### Docker sandbox Q&A
 
 **Q: are all agents pre-installed onto the vm or upon request?**
-A: If you mean Docker Desktop’s Docker Sandboxes, the CLI comes preinstalled in an agent-specific template. Docker uses that template when it creates the sandbox.
+A:the CLI comes preinstalled in an agent-specific template. Docker uses that template when it creates the sandbox.
 - `sbx run claude` creates a sandbox from the Claude template and launches Claude Code.
 - `sbx run codex` creates a sandbox from the Codex template and launches Codex. Claude Code isn’t installed as part of that setup.
 
 *Take away*
 
-Docker provides [base images for sandbox workloads](https://docs.docker.com/sandboxes/kits/author/base-images/) that contains agent CLI built in,
-including Claude code, codex, and etc.
+Docker provides [base images for sandbox workloads](https://docs.docker.com/sandboxes/kits/author/base-images/) that contains agent CLI built in, including Claude code, codex, and etc.
 For example, we can use `docker/sandbox-templates:codex` as-is or as the Dockerfile’s FROM image.
 It already includes Codex, and it’s a regular container image on Docker Hub, so it works with Docker or Podman without sbx or Docker Desktop.
 
@@ -322,9 +203,13 @@ There are also the options to
 - [Use your own Linux image](https://docs.docker.com/sandboxes/kits/author/base-images/#use-your-own-linux-image)
 
 
+## Other References
 
-
-## References
-
-- docker sandbox: https://docs.docker.com/sandboxes/
-- sandbox CLI: https://docs.docker.com/sandboxes-cli/
+- [docker sandbox](https://docs.docker.com/sandboxes/)
+- [sandbox CLI](https://docs.docker.com/sandboxes-cli/)
+- [base images for sandbox workloads](https://docs.docker.com/sandboxes/kits/author/base-images/)
+- [sbx examples](https://github.com/docker/sandbox-kit-spec/tree/main/examples)
+- [Why MicroVMs: The Architecture Behind Docker Sandboxes](https://www.docker.com/blog/why-microvms-the-architecture-behind-docker-sandboxes/)
+- [Docker Sandboxes vs. Containers: Choosing the Right Isolation for AI Agents](https://www.docker.com/blog/docker-sandboxes-vs-containers/)
+- [Docker Sandboxes OnePager](https://www.docker.com/guide/Docker-Sandboxes-OnePager/)
+- [Comparing sandboxing approaches for AI agents](https://www.docker.com/blog/comparing-sandboxing-approaches-ai-agents/)
