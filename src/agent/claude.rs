@@ -27,10 +27,12 @@ const PLACEHOLDER_API_KEY: &str = "sk-ant-api03-proxy-managed";
 /// agents, commands, skills and output styles are instructions. Writable, a prompt-injected agent could run code on
 /// the Mac, or steer the host's Claude.
 /// Not `~/.claude.json`, `history.jsonl`, `ide/`, …: host state, secrets, macOS binaries.
-/// Linked whole: files, and `plugins`, whose entries refer to each other (`installed_plugins.json`).
-const READ_ONLY_SETTINGS: [&str; 3] = ["CLAUDE.md", "settings.json", "plugins"];
-/// Folders whose entries are each linked: the sandbox can add its own beside them.
-const READ_ONLY_ENTRY_SETTINGS: [&str; 5] = ["rules", "agents", "commands", "skills", "output-styles"];
+/// Linked whole (`Sharing::ReadOnly`): files, which have no entries, and `plugins`, whose entries
+/// refer to each other (`installed_plugins.json`).
+const READ_ONLY_WHOLE: [&str; 3] = ["CLAUDE.md", "settings.json", "plugins"];
+/// Linked per entry (`Sharing::ReadOnlyEntries`): folders whose entries stand alone, so the sandbox can
+/// add its own beside them.
+const READ_ONLY_PER_ENTRY: [&str; 5] = ["rules", "agents", "commands", "skills", "output-styles"];
 /// Shared read-write, from the host's `~/.claude`: under it, only the workspace's own folder
 /// (`project_dir_name`), its sessions.
 const PROJECTS_DIR: &str = "projects";
@@ -141,10 +143,10 @@ impl AgentProvider for Claude {
     /// - read-only mount: will be removed by Mirror (daemon): mirror::sync.
     /// - read/write: an empty folder will be created on the host by repoint_mount_sources (src/daemon/sandbox.rs:479)
     fn host_agent_config_mounts(&self, config_home: &Path, workspace: &Path) -> Vec<Mount> {
-        let shared = READ_ONLY_SETTINGS
+        let shared = READ_ONLY_WHOLE
             .iter()
             .map(|name| (name, Sharing::ReadOnly))
-            .chain(READ_ONLY_ENTRY_SETTINGS.iter().map(|name| (name, Sharing::ReadOnlyEntries)));
+            .chain(READ_ONLY_PER_ENTRY.iter().map(|name| (name, Sharing::ReadOnlyEntries)));
         let mut mounts: Vec<Mount> = shared
             .map(|(name, sharing)| Mount {
                 host: config_home.join(name),
