@@ -66,7 +66,7 @@ pub trait AgentProvider: ServiceAuth {
 
     /// The settings under `config_home` to share with a sandbox whose workspace is `workspace`.
     /// Read-write ones must be folders (see `Sharing::ReadWrite`).
-    fn setting_mounts(&self, config_home: &Path, workspace: &Path) -> Vec<Mount>;
+    fn host_agent_config_mounts(&self, config_home: &Path, workspace: &Path) -> Vec<Mount>;
 
     /// Whether session `session_id` of `workspace` exists under `config_home`, so it can be resumed.
     fn session_exists(&self, config_home: &Path, workspace: &Path, session_id: &str) -> bool;

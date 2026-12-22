@@ -118,7 +118,7 @@ impl AgentProvider for Claude {
     /// If a path doesn't exist on host machine
     /// - read-only mount: will be removed by Mirror (daemon): mirror::sync.
     /// - read/write: an empty folder will be created on the host by repoint_mount_sources (src/daemon/sandbox.rs:479)
-    fn setting_mounts(&self, config_home: &Path, workspace: &Path) -> Vec<Mount> {
+    fn host_agent_config_mounts(&self, config_home: &Path, workspace: &Path) -> Vec<Mount> {
         let shared = READ_ONLY_SETTINGS
             .iter()
             .map(|name| (name, Sharing::ReadOnly))
@@ -521,9 +521,9 @@ mod tests {
     }
 
     #[test]
-    fn setting_mounts_share_settings_read_only_and_the_project_read_write() -> Result<()> {
+    fn host_agent_config_mounts_share_settings_read_only_and_the_project_read_write() -> Result<()> {
         let host = Path::new("/Users/me/.claude");
-        let mounts = Claude::new(None).setting_mounts(host, Path::new("/Users/me/app"));
+        let mounts = Claude::new(None).host_agent_config_mounts(host, Path::new("/Users/me/app"));
         let sharing = |name: &str| mounts.iter().find(|m| m.in_config_dir == Path::new(name)).unwrap().sharing;
         assert_eq!(sharing("settings.json"), Sharing::ReadOnly);
         assert_eq!(sharing("plugins"), Sharing::ReadOnly);

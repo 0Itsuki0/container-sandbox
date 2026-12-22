@@ -15,6 +15,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use super::host_listeners::{self, HostListeners};
 use super::port_relays::{self, PortRelay};
+use super::host_agent_config_watcher::{HostAgentConfigWatch, HostAgentConfigWatcher};
 use super::{DaemonRequest, DaemonResponse, launchd};
 use crate::agent;
 use super::egress_proxy::{EGRESS_PROXY_PORT, EgressProxy};
@@ -27,8 +28,6 @@ use crate::sandbox::setup;
 /// lets a relaunch reuse it, and ends a daemon that started but never got a request.
 const IDLE_EXIT: Duration = Duration::from_secs(2);
 const ACCEPT_POLL: Duration = Duration::from_millis(50);
-/// How often the host's read-only settings are checked for changes.
-const SETTINGS_SYNC: Duration = Duration::from_secs(1);
 
 /// The running sandboxes, and whether to notify when their agent exits (a detached run with
 /// `--notify`). Added when a start is prepared, removed when its agent's exit is reported or a stop
@@ -41,6 +40,8 @@ pub(super) struct RunningSandbox {
     pub(super) remove_after_run: bool,
     /// Its published ports; they stop when this entry is removed.
     _port_relays: Vec<PortRelay>,
+    /// Its host agent config kept in sync with the Mac while this entry lives.
+    _host_agent_config_watch: HostAgentConfigWatch,
 }
 
 /// Relay `ports` to container `container_id` while the sandbox runs.
@@ -152,6 +153,7 @@ pub fn run() -> Result<()> {
     let egress_proxy = Arc::new(EgressProxy::start(SocketAddr::from((any, EGRESS_PROXY_PORT)), host_listeners::ask_to_connect)?);
     // No proxy routes and no Keychain reads here: a sandbox gets its route (and this daemon's CA)
     // when it's run.
+    let host_agent_config_watcher = Arc::new(HostAgentConfigWatcher::start()?);
     // Once, at start: sandboxes already running (this daemon replaced one) keep it up.
     let mut already_running = HashMap::new();
     for sandbox in sandbox_process::running_sandboxes()? {
@@ -163,23 +165,18 @@ pub fn run() -> Result<()> {
             notify_on_exit: false,
             remove_after_run: sandbox.remove_after_run,
             _port_relays: port_relays,
+            _host_agent_config_watch: host_agent_config_watcher.watch(&sandbox.name),
         };
         already_running.insert(sandbox.name, entry);
     }
     let running: Arc<RunningSandboxes> = Arc::new(Mutex::new(already_running));
     host_listeners::start(&egress_proxy, &running);
-    thread::spawn(|| {
-        loop {
-            thread::sleep(SETTINGS_SYNC);
-            setup::sync_all_settings();
-        }
-    });
 
     let open = Arc::new(Mutex::new(0usize));
     let mut idle_since = Instant::now();
     loop {
         match listener.accept() {
-            Ok((connection, _)) => start_connection(&egress_proxy, &running, &open, connection)?,
+            Ok((connection, _)) => start_connection(&egress_proxy, &running, &host_agent_config_watcher, &open, connection)?,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(ACCEPT_POLL);
                 if *open.lock().unwrap() > 0 || !running.lock().unwrap().is_empty() {
@@ -201,15 +198,17 @@ pub fn run() -> Result<()> {
 fn start_connection(
     egress_proxy: &Arc<EgressProxy>,
     running: &Arc<RunningSandboxes>,
+    host_agent_config_watcher: &Arc<HostAgentConfigWatcher>,
     open: &Arc<Mutex<usize>>,
     connection: UnixStream,
 ) -> Result<()> {
     // Accepted from a non-blocking listener: macOS hands it over non-blocking too.
     connection.set_nonblocking(false)?;
     *open.lock().unwrap() += 1;
-    let (egress_proxy, running, open) = (egress_proxy.clone(), running.clone(), open.clone());
+    let (egress_proxy, running, host_agent_config_watcher, open) =
+        (egress_proxy.clone(), running.clone(), host_agent_config_watcher.clone(), open.clone());
     thread::spawn(move || {
-        if let Err(error) = serve_connection(&egress_proxy, &running, connection) {
+        if let Err(error) = serve_connection(&egress_proxy, &running, &host_agent_config_watcher, connection) {
             eprintln!("request failed: {error:#}");
         }
         *open.lock().unwrap() -= 1;
@@ -218,11 +217,16 @@ fn start_connection(
 }
 
 /// One request, its response, then wait until the CLI closes the connection.
-fn serve_connection(egress_proxy: &EgressProxy, running: &RunningSandboxes, connection: UnixStream) -> Result<()> {
+fn serve_connection(
+    egress_proxy: &EgressProxy,
+    running: &RunningSandboxes,
+    host_agent_config_watcher: &HostAgentConfigWatcher,
+    connection: UnixStream,
+) -> Result<()> {
     let mut reader = BufReader::new(connection.try_clone()?);
     let mut line = String::new();
     reader.read_line(&mut line)?;
-    let response = match handle_request(egress_proxy, running, serde_json::from_str(&line)?) {
+    let response = match handle_request(egress_proxy, running, host_agent_config_watcher, serde_json::from_str(&line)?) {
         Ok(response) => response,
         Err(error) => DaemonResponse::Error(format!("{error:#}")),
     };
@@ -235,6 +239,7 @@ fn serve_connection(egress_proxy: &EgressProxy, running: &RunningSandboxes, conn
 fn handle_request(
     egress_proxy: &EgressProxy,
     running: &RunningSandboxes,
+    host_agent_config_watcher: &HostAgentConfigWatcher,
     request: DaemonRequest,
 ) -> Result<DaemonResponse> {
     Ok(match request {
@@ -261,8 +266,12 @@ fn handle_request(
                     notify_on_exit: detach_task.is_some() && notify_on_exit,
                     remove_after_run: prepared.remove_after_run,
                     _port_relays: port_relays,
+                    _host_agent_config_watch: host_agent_config_watcher.watch(&name),
                 };
                 running.lock().unwrap().insert(name, entry);
+            } else {
+                // Its watch kept; its config home may have switched in `prepare`.
+                host_agent_config_watcher.reread_sources(&name);
             }
             DaemonResponse::RunPrepared { container_id: prepared.container_id, running: prepared.running }
         }

@@ -165,7 +165,7 @@ pub(crate) fn prepare(
     write_ca_and_helpers(name, ca_pem, services)?;
     // Linked before the agent starts: it creates some of these folders (`plugins`, `projects`) if
     // missing, and a real one would win over the link (tested).
-    sync_settings(&sandbox)?;
+    sync_host_agent_config(&sandbox)?;
     let (subnet, gateway) = network_subnet_and_gateway(&network_name(name))?;
     let bin = bin_dir_in_container();
     let dir = paths::sandbox_dir(name)?;
@@ -242,36 +242,79 @@ pub(crate) fn update(name: &str, changes: SettingsUpdate, services: &dyn HostSer
     Ok(rebuild)
 }
 
-/// Bring every sandbox's settings up to date with its config home: the mirror, and the links in
-/// its own config folder. Live in a running sandbox: both are mounted.
-pub(crate) fn sync_all_settings() {
-    let Ok(sandboxes) = registry::list() else { return };
-    for sandbox in sandboxes {
-        if let Err(error) = sync_settings_locked(&sandbox.name) {
-            eprintln!("settings sync for {} failed: {error:#}", sandbox.name);
+/// What a sandbox's host agent config sync reads from the Mac, for the daemon's watcher.
+pub(crate) struct HostAgentConfigSources {
+    /// Its recorded config home.
+    pub(crate) home: PathBuf,
+    /// The shared entries in it whose contents the sync mirrors and links (not the read-write ones).
+    pub(crate) shared: Vec<PathBuf>,
+    /// Where symlinks in them lead, outside the home: a change there isn't under the home.
+    pub(crate) linked: Vec<PathBuf>,
+}
+
+/// Sandbox `name`'s `HostAgentConfigSources`, as real paths: FSEvents reports real paths. `None`: no
+/// such sandbox.
+pub(crate) fn host_agent_config_sources(name: &str) -> Result<Option<HostAgentConfigSources>> {
+    let Some(sandbox) = registry::find(name)? else { return Ok(None) };
+    let home = sandbox.config_home.canonicalize()?;
+    let shared: Vec<PathBuf> = host_agent_config_mounts(&sandbox)
+        .into_iter()
+        .filter(|mount| mount.sharing != Sharing::ReadWrite)
+        .map(|mount| real_path(&mount.host))
+        .collect();
+    let mut linked = Vec::new();
+    for path in &shared {
+        collect_links_outside(path, &home, 0, &mut linked);
+    }
+    linked.sort();
+    linked.dedup();
+    Ok(Some(HostAgentConfigSources { home, shared, linked }))
+}
+
+/// `path` with its symlinks resolved; for a path not there yet, its parent's, with its name.
+fn real_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| match (path.parent().map(Path::canonicalize), path.file_name()) {
+        (Some(Ok(parent)), Some(name)) => parent.join(name),
+        _ => path.to_owned(),
+    })
+}
+
+/// Add to `linked` the real paths outside `home` that `path` leads to through symlinks, followed
+/// like the mirror follows them (`mirror::MAX_DEPTH` against loops).
+fn collect_links_outside(path: &Path, home: &Path, depth: usize, linked: &mut Vec<PathBuf>) {
+    if depth > mirror::MAX_DEPTH {
+        return;
+    }
+    let Ok(real) = path.canonicalize() else { return };
+    if !real.starts_with(home) {
+        linked.push(real);
+    }
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            collect_links_outside(&entry.path(), home, depth + 1, linked);
         }
     }
 }
 
-/// `sync_settings` under sandbox `name`'s lock, if it still exists then: `rm` may have removed it
-/// since the list was read, and syncing would create its folders again.
-fn sync_settings_locked(name: &str) -> Result<()> {
+/// `sync_host_agent_config` under sandbox `name`'s lock, if it still exists then: `rm` may have removed it
+/// meanwhile, and syncing would create its folders again.
+pub(crate) fn sync_host_agent_config_locked(name: &str) -> Result<()> {
     let sandbox_lock = lock::acquire(name)?;
     match registry::find(name)? {
-        Some(sandbox) => sync_settings(&sandbox),
+        Some(sandbox) => sync_host_agent_config(&sandbox),
         // Taking the lock made its lock file again: removed, like `rm` does.
         None => sandbox_lock.delete_file(),
     }
 }
 
 /// `sandbox`'s mount sources, mirror and config-folder links, from its config home.
-fn sync_settings(sandbox: &Sandbox) -> Result<()> {
-    let mounts = setting_mounts(sandbox);
+fn sync_host_agent_config(sandbox: &Sandbox) -> Result<()> {
+    let mounts = host_agent_config_mounts(sandbox);
     let (read_write, read_only): (Vec<Mount>, Vec<Mount>) =
         mounts.iter().cloned().partition(|mount| mount.sharing == Sharing::ReadWrite);
     repoint_mount_sources(&sandbox.name, &read_write)?;
-    mirror_read_only_settings(&sandbox.name, &read_only)?;
-    link_settings(&agent_config_dir(sandbox)?, &mounts)
+    mirror_read_only_host_agent_config(&sandbox.name, &read_only)?;
+    link_host_agent_config(&agent_config_dir(sandbox)?, &mounts)
 }
 
 /// `sandbox`'s own config folder for its agent, on the host: `sandbox-settings/<name>/<agent>/`.
@@ -360,7 +403,7 @@ fn create_container(sandbox: &Sandbox, image: &str, services: &dyn HostServices)
     let name = &sandbox.name;
     let network = network_name(name);
     let (_, gateway) = network_subnet_and_gateway(&network)?;
-    let read_write: Vec<Mount> = setting_mounts(sandbox)
+    let read_write: Vec<Mount> = host_agent_config_mounts(sandbox)
         .into_iter()
         .filter(|mount| mount.sharing == Sharing::ReadWrite)
         .collect();
@@ -438,9 +481,9 @@ fn ensure_target_is_free(target: &Path, workspace: &Path) -> Result<()> {
 }
 
 /// The settings of `sandbox`'s config home to share.
-fn setting_mounts(sandbox: &Sandbox) -> Vec<Mount> {
+fn host_agent_config_mounts(sandbox: &Sandbox) -> Vec<Mount> {
     match agent::get(&sandbox.agent, None) {
-        Some(provider) => provider.setting_mounts(&sandbox.config_home, &sandbox.workspace),
+        Some(provider) => provider.host_agent_config_mounts(&sandbox.config_home, &sandbox.workspace),
         None => Vec::new(),
     }
 }
@@ -474,7 +517,7 @@ fn mount_source_path(name: &str, in_config_dir: &Path) -> Result<PathBuf> {
 }
 
 /// Mirror sandbox `name`'s read-only settings from the host.
-fn mirror_read_only_settings(name: &str, read_only: &[Mount]) -> Result<()> {
+fn mirror_read_only_host_agent_config(name: &str, read_only: &[Mount]) -> Result<()> {
     std::fs::create_dir_all(paths::read_only_mirror_dir(name)?)?;
     for mount in read_only {
         mirror::sync(&mount.host, &read_only_mirror_path(name, &mount.in_config_dir)?)?;
@@ -503,7 +546,7 @@ fn config_dir_link_lines(config_dir: &str) -> String {
 /// Link `mounts` into the sandbox's own config folder `config` (on the host; mounted in the
 /// container). The links point at container paths, so they resolve only there. Never replaces a
 /// real file or folder, nor a link of the sandbox's own: those win.
-fn link_settings(config: &Path, mounts: &[Mount]) -> Result<()> {
+fn link_host_agent_config(config: &Path, mounts: &[Mount]) -> Result<()> {
     std::fs::create_dir_all(config)?;
     for mount in mounts {
         let link = config.join(&mount.in_config_dir);
@@ -634,7 +677,7 @@ mod tests {
             mount("skills", Sharing::ReadOnlyEntries),
             mount("projects/-app", Sharing::ReadWrite),
         ];
-        link_settings(config, &mounts)?;
+        link_host_agent_config(config, &mounts)?;
 
         let target = |path: &str| std::fs::read_link(config.join(path)).ok();
         assert_eq!(target("CLAUDE.md"), Some(PathBuf::from("/mnt/container-sandbox-settings/CLAUDE.md")));
@@ -648,7 +691,7 @@ mod tests {
 
         // Gone from the Mac: its link goes; the sandbox's own stays.
         std::fs::remove_dir(home.join("skills/a"))?;
-        link_settings(config, &mounts)?;
+        link_host_agent_config(config, &mounts)?;
         assert!(config.join("skills/a").symlink_metadata().is_err());
         assert!(config.join("skills/b").is_dir() && config.join("skills/own").is_dir());
         Ok(())

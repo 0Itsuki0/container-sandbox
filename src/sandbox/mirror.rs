@@ -7,7 +7,7 @@ use std::io;
 use std::path::Path;
 
 /// Guards against symlink loops; real settings folders are a few levels deep.
-const MAX_DEPTH: usize = 16;
+pub(super) const MAX_DEPTH: usize = 16;
 
 /// Make `mirror` a copy of `source`: add, update, delete. Symlinks in `source` are followed.
 /// `source` missing → `mirror` removed.

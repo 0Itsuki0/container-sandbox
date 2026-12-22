@@ -7,12 +7,14 @@
 //! - `launchd`: the daemon's launchd job and socket
 //! - `host_listeners`: what sandboxes ask of the Mac (open-url, clipboard, file requests)
 //! - `port_relays`: a running sandbox's published ports
+//! - `host_agent_config_watcher`: running sandboxes' host agent config kept in sync with the Mac, on changes
 //! - `egress_proxy`: the egress proxy every sandbox's traffic goes out through
 
 mod daemon_process;
 mod host_listeners;
 mod launchd;
 mod port_relays;
+mod host_agent_config_watcher;
 mod egress_proxy;
 
 use std::path::PathBuf;
