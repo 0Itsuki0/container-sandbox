@@ -14,7 +14,8 @@ use super::container::{
     run_container, run_container_showing_messages, start_attached,
 };
 use super::lock;
-use super::registry::{self, Sandbox};
+use super::Sandbox;
+use super::registry;
 use super::{PortMapping, Volume};
 use crate::daemon::{self, DaemonRequest, DaemonResponse};
 use crate::egress::{Egress, NetworkPolicy};

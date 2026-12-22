@@ -1,7 +1,7 @@
 //! Sandboxes: each one a container, its own internal network, its folders, a registry entry.
 //! A sandbox owns them; its container is recreated when gone.
 //!
-//! - `sandbox_process`: `run`, `ls`, `stop`, `rm`, `prune`, `port`, as the CLI runs them
+//! - `sandbox_process`: `run`, `inspect`, `update`, `ls`, `stop`, `rm`, `prune`, as the CLI runs them
 //! - `setup`: creating a sandbox, recreating its container, its settings and scripts for a run
 //! - `registry`: `registry/<name>.json`, one per sandbox
 //! - `lock`: one operation at a time per sandbox
@@ -21,7 +21,38 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use anyhow::{Context, bail, ensure};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+use crate::egress::NetworkPolicy;
+
+/// A sandbox, as the registry records it (`registry/<name>.json`): what it is and how it's set up.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Sandbox {
+    /// What the user names it (`--name`, default a uuid); its file, network and folders are keyed by it.
+    pub(crate) name: String,
+    /// Its container's id (`container create --name`): a uuid. The container belongs to the sandbox
+    /// and can be recreated, under a new id if this one is taken.
+    pub(crate) container_id: String,
+    pub(crate) agent: String,
+    pub(crate) created: DateTime<Utc>,
+    /// The sandbox's last session, resumed by its next run.
+    pub(crate) session_id: String,
+    /// The host directory mounted at the same path in the container.
+    pub(crate) workspace: PathBuf,
+    pub(crate) read_only: bool,
+    /// The agent's host config dir the sandbox uses (Claude: `CLAUDE_CONFIG_DIR` / `~/.claude`).
+    pub(crate) config_home: PathBuf,
+    /// Published on this Mac while it runs; read when a run starts.
+    pub(crate) ports: Vec<PortMapping>,
+    /// The user's mounts (`-v`), built into its container.
+    pub(crate) volumes: Vec<Volume>,
+    /// Which hosts it may reach (`--network`); read when a run starts, like `ports`.
+    pub(crate) network: NetworkPolicy,
+    /// Set by `run --rm` for the run in progress: removed when its agent exits by itself (a stop
+    /// asked for keeps it). Kept here, not only in the daemon: a restarted daemon still knows.
+    pub(crate) remove_after_run: bool,
+}
 
 /// A sandbox's name is part of paths (its registry entry, folders, lock) and of its network's name:
 /// letters, digits, `.`, `_`, `-`, not starting with `.` (no `..`, no hidden files), at most 100.

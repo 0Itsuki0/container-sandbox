@@ -11,7 +11,8 @@ use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
 
 use super::container::{ContainerState, container_image, container_states, network_name, run_container};
-use super::registry::{self, Sandbox};
+use super::Sandbox;
+use super::registry;
 use super::{PortMapping, Volume, lock, mirror};
 use crate::agent::{self, AgentProvider, Mount, Sharing, StartMode};
 use crate::egress::{NetworkPolicy, PROXY_PORT, Subnet};

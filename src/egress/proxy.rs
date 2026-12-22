@@ -27,6 +27,7 @@ use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+use super::Egress;
 use super::ca::Ca;
 use super::keychain;
 use super::network_policy::{NetworkAction, NetworkPolicy};
@@ -36,13 +37,6 @@ use super::service_auth::{Body, ServiceAuth, full_body};
 /// `ask`). Blocks until answered.
 pub(crate) type AskToConnect = fn(sandbox_name: &str, host: &str) -> bool;
 
-/// A running proxy. Dropping it stops the proxy.
-pub(crate) struct Egress {
-    ca_pem: String,
-    state: Arc<ProxyState>,
-    shutdown: Option<oneshot::Sender<()>>,
-    serving_thread: Option<thread::JoinHandle<()>>,
-}
 
 /// An IPv4 subnet, e.g. `192.168.65.0/24`.
 #[derive(Clone, Copy, Debug)]
@@ -94,7 +88,7 @@ impl SandboxRoute {
 
 /// What every proxied connection shares: the sandboxes' routes, the CA it intercepts with, the
 /// connector for upstream TLS, the dialog for a policy's `ask`.
-struct ProxyState {
+pub(super) struct ProxyState {
     routes: RwLock<Vec<Arc<SandboxRoute>>>,
     ca: Ca,
     upstream_tls: TlsConnector,

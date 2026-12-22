@@ -7,39 +7,10 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 
-use super::{PortMapping, Volume, ensure_valid_name};
-use crate::egress::NetworkPolicy;
+use super::{Sandbox, ensure_valid_name};
 use crate::paths;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Sandbox {
-    /// What the user names it (`--name`, default a uuid); its file, network and folders are keyed by it.
-    pub(crate) name: String,
-    /// Its container's id (`container create --name`): a uuid. The container belongs to the sandbox
-    /// and can be recreated, under a new id if this one is taken.
-    pub(crate) container_id: String,
-    pub(crate) agent: String,
-    pub(crate) created: DateTime<Utc>,
-    /// The sandbox's last session, resumed by its next run.
-    pub(crate) session_id: String,
-    /// The host directory mounted at the same path in the container.
-    pub(crate) workspace: PathBuf,
-    pub(crate) read_only: bool,
-    /// The agent's host config dir the sandbox uses (Claude: `CLAUDE_CONFIG_DIR` / `~/.claude`).
-    pub(crate) config_home: PathBuf,
-    /// Published on this Mac while it runs; read when a run starts.
-    pub(crate) ports: Vec<PortMapping>,
-    /// The user's mounts (`-v`), built into its container.
-    pub(crate) volumes: Vec<Volume>,
-    /// Which hosts it may reach (`--network`); read when a run starts, like `ports`.
-    pub(crate) network: NetworkPolicy,
-    /// Set by `run --rm` for the run in progress: removed when its agent exits by itself (a stop
-    /// asked for keeps it). Kept here, not only in the daemon: a restarted daemon still knows.
-    pub(crate) remove_after_run: bool,
-}
 
 /// Sandbox `name`, if there is one.
 pub(crate) fn find(name: &str) -> Result<Option<Sandbox>> {
