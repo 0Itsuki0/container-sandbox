@@ -7,6 +7,11 @@ Container Sandboxes creates isolated sandbox environments (VM) for AI agents, po
 - No file access outside of the current directory unless explicitly mounted.
 - Custom network control.
 
+## Demo
+
+https://github.com/user-attachments/assets/7ff28858-ff1c-410a-b648-2ab576e844d6
+
+
 ## Mine vs Docker Sandbox
 
 In addition to the differences on
